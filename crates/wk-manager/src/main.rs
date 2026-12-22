@@ -104,7 +104,7 @@ fn run_cli(args: &[String]) -> i32 {
                --getlog           Use headless /getlog instead of fast-forward /playat 999\n  \
                --deep             Run isolated per-DLL probes + combined diff\n  \
                --json             Output full JSON report\n  \
-               --allow <a;b>      Explicit wk*.dll list\n  \
+               --allow <a;b>      Explicit wk*.dll list (in load order)\n  \
                --quiesce <ms>     Async quiescence window (default: 1100)\n  \
                --max-wait <ms>    Max probe timeout (default: 8000 / 15000 for replay)"
         );
@@ -183,11 +183,13 @@ fn run_cli(args: &[String]) -> i32 {
     }
 
     let enabled = allow_override.unwrap_or_else(|| {
-        discover_wk_modules(&dir)
+        let mut names: Vec<String> = discover_wk_modules(&dir)
             .into_iter()
             .filter(|m| !m.in_disabled_folder && cfg.is_module_enabled(&m.name))
             .map(|m| m.name)
-            .collect()
+            .collect();
+        cfg.sort_names_by_load_order(&mut names);
+        names
     });
 
     let res = if let Some(replay) = replay_path {

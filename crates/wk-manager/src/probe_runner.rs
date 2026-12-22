@@ -32,9 +32,9 @@ use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_WAIT,
 };
 use windows_sys::Win32::System::Threading::{
-    CreateProcessW, CreateRemoteThread, GetCurrentProcessId, GetExitCodeProcess, ResumeThread,
-    TerminateProcess, WaitForSingleObject, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT,
-    PROCESS_INFORMATION, STARTUPINFOW,
+    CreateProcessW, CreateRemoteThread, GetCurrentProcessId, GetExitCodeProcess, GetExitCodeThread,
+    ResumeThread, TerminateProcess, WaitForSingleObject, CREATE_SUSPENDED,
+    CREATE_UNICODE_ENVIRONMENT, PROCESS_INFORMATION, STARTUPINFOW,
 };
 
 static PIPE_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -163,6 +163,7 @@ pub fn launch_wa_with_monitor(
     extra_args: &str,
     mode: ProbeMode,
     allow_list: Option<&[String]>,
+    load_order: Option<&[String]>,
     watchdog_log: Option<&Path>,
 ) -> Result<u32, String> {
     let wa_exe = wa_dir.join("WA.exe");
@@ -182,6 +183,11 @@ pub fn launch_wa_with_monitor(
     )];
     if let Some(list) = allow_list {
         env_overrides.push(("WKEX_ALLOW_LIST", list.join(";")));
+    }
+    if let Some(order) = load_order {
+        if !order.is_empty() {
+            env_overrides.push(("WKEX_LOAD_ORDER", order.join(";")));
+        }
     }
     if let Some(log) = watchdog_log {
         if let Some(p) = log.parent() {
@@ -256,6 +262,9 @@ where
     ];
     if let Some(list) = allow_list {
         env_overrides.push(("WKEX_ALLOW_LIST", list.join(";")));
+        if list.len() > 1 {
+            env_overrides.push(("WKEX_LOAD_ORDER", list.join(";")));
+        }
     }
     if let Some(iso) = isolated_module {
         env_overrides.push(("WKEX_ISOLATED", iso.to_string()));
@@ -333,6 +342,8 @@ where
         CloseHandle(hproc);
     }
 
+    // Ensure reader_handle cannot block forever in ConnectNamedPipe if child exited before connecting.
+    unblock_named_pipe(&pipe_name);
     let events = reader_handle.join().unwrap_or_default();
 
     let mut final_report: Option<ProbeReport> = None;
@@ -488,6 +499,9 @@ where
         ("WKEX_MAX_WAIT_MS", max_wait_ms.to_string()),
         ("WKEX_ALLOW_LIST", enabled_modules.join(";")),
     ];
+    if enabled_modules.len() > 1 {
+        env_overrides.push(("WKEX_LOAD_ORDER", enabled_modules.join(";")));
+    }
     if !fast_forward {
         env_overrides.push(("WKEX_REPLAY_LOG", replay_log.to_string_lossy().into_owned()));
     }
@@ -586,6 +600,7 @@ where
         }
     }
     unsafe { CloseHandle(hproc) };
+    unblock_named_pipe(&pipe_name);
     let _ = reader_handle.join();
 
     while let Ok(ev) = ev_rx.try_recv() {
@@ -737,11 +752,21 @@ unsafe fn inject_dll(hproc: HANDLE, dll_path: &Path) -> Result<(), String> {
     }
 
     let wait = WaitForSingleObject(rthread, 10_000);
+    let mut remote_hmod: u32 = 0;
+    if wait == WAIT_OBJECT_0 {
+        GetExitCodeThread(rthread, &mut remote_hmod);
+    }
     CloseHandle(rthread);
     VirtualFreeEx(hproc, remote_mem, 0, MEM_RELEASE);
 
     if wait != WAIT_OBJECT_0 {
         return Err("Timed out waiting for wkProbeMonitor.dll initialization".into());
+    }
+    if remote_hmod == 0 {
+        return Err(format!(
+            "Failed to inject {} (remote LoadLibraryW returned NULL)",
+            dll_path.display()
+        ));
     }
     Ok(())
 }

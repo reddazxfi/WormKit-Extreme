@@ -46,7 +46,7 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::{
     InitCommonControlsEx, ICC_LISTVIEW_CLASSES, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX,
     LVCF_FMT, LVCF_SUBITEM, LVCF_TEXT, LVCF_WIDTH, LVCFMT_LEFT, LVCOLUMNW, LVIF_STATE, LVIF_TEXT,
-    LVIS_SELECTED, LVITEMW, LVM_DELETEALLITEMS, LVM_GETITEMSTATE, LVM_GETNEXTITEM,
+    LVIS_FOCUSED, LVIS_SELECTED, LVITEMW, LVM_DELETEALLITEMS, LVM_GETITEMSTATE, LVM_GETNEXTITEM,
     LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEMSTATE,
     LVM_SETITEMTEXTW, LVNI_SELECTED, LVN_ITEMCHANGED, LVS_EX_CHECKBOXES, LVS_EX_FULLROWSELECT,
     LVS_EX_GRIDLINES, LVS_REPORT, LVS_SHOWSELALWAYS, LVS_SINGLESEL, NMHDR, NMLISTVIEW, NM_DBLCLK,
@@ -93,6 +93,10 @@ pub const SID_BTN_REPLAY: isize = 706;
 pub const SID_BTN_PLAY: isize = 707;
 pub const SID_BTN_ADVANCED: isize = 708;
 pub const SID_BTN_CONFIG: isize = 709;
+pub const SID_BTN_MOVE_UP: isize = 710;
+pub const SID_BTN_MOVE_DOWN: isize = 711;
+pub const SID_BTN_RESET_ORDER: isize = 712;
+const SID_LBL_ORDER: isize = 713;
 
 /// Result returned when the Simple GUI closes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -125,6 +129,10 @@ struct SimpleUi {
     h_btn_browse: HWND,
     h_lbl_banner: HWND,
     h_lv_mods: HWND,
+    h_lbl_order: HWND,
+    h_btn_up: HWND,
+    h_btn_down: HWND,
+    h_btn_reset_order: HWND,
     h_btn_check: HWND,
     h_btn_replay: HWND,
     h_btn_config: HWND,
@@ -374,6 +382,27 @@ unsafe fn lv_add_row(lv: HWND, row: i32, cols: &[&str], checked: bool) {
     SendMessageW(lv, LVM_SETITEMSTATE, row as WPARAM, &st_item as *const _ as LPARAM);
 }
 
+unsafe fn lv_select_row(lv: HWND, row: i32) {
+    let st_item = LVITEMW {
+        mask: LVIF_STATE,
+        iItem: row,
+        iSubItem: 0,
+        state: LVIS_SELECTED | LVIS_FOCUSED,
+        stateMask: LVIS_SELECTED | LVIS_FOCUSED,
+        pszText: ptr::null_mut(),
+        cchTextMax: 0,
+        iImage: 0,
+        lParam: 0,
+        iIndent: 0,
+        iGroupId: 0,
+        cColumns: 0,
+        puColumns: ptr::null_mut(),
+        piColFmt: ptr::null_mut(),
+        iGroup: 0,
+    };
+    SendMessageW(lv, LVM_SETITEMSTATE, row as WPARAM, &st_item as *const _ as LPARAM);
+}
+
 unsafe fn lv_is_checked(lv: HWND, row: i32) -> bool {
     let state = SendMessageW(lv, LVM_GETITEMSTATE, row as WPARAM, 0xF000) as u32;
     (state >> 12) == 2
@@ -512,13 +541,21 @@ impl SimpleUi {
 
         // Simple Modules Checklist
         let status_h = 22;
+        let order_h = 24;
         let btn_h = 34;
         let ly = by + 56;
-        let lh = (h - ly - btn_h - status_h - 24).max(120);
+        let lh = (h - ly - order_h - btn_h - status_h - 32).max(110);
         MoveWindow(self.h_lv_mods, pad, ly, w - pad * 2, lh, 0);
 
+        // Load Order row
+        let oy = ly + lh + 7;
+        MoveWindow(self.h_lbl_order, pad, oy + 4, 72, 18, 0);
+        MoveWindow(self.h_btn_up, pad + 76, oy, 82, order_h, 0);
+        MoveWindow(self.h_btn_down, pad + 164, oy, 92, order_h, 0);
+        MoveWindow(self.h_btn_reset_order, pad + 262, oy, 96, order_h, 0);
+
         // Bottom action buttons
-        let ay = ly + lh + 10;
+        let ay = oy + order_h + 9;
         MoveWindow(self.h_btn_check, pad, ay, 128, btn_h, 0);
         MoveWindow(self.h_btn_replay, pad + 136, ay, 136, btn_h, 0);
         MoveWindow(self.h_btn_config, pad + 280, ay, 92, btn_h, 0);
@@ -575,7 +612,9 @@ impl SimpleState {
     }
 
     unsafe fn rescan(&mut self, ui: &SimpleUi) {
-        self.modules = discover_wk_modules(&self.wa_dir)
+        let mut discovered = discover_wk_modules(&self.wa_dir);
+        self.cfg.sort_discovered_by_load_order(&mut discovered);
+        self.modules = discovered
             .into_iter()
             .map(|disc| {
                 let pe = inspect_pe_file(&disc.path);
@@ -727,27 +766,39 @@ impl SimpleState {
                     }
                 }
             };
+            let order_txt = format!("{}", i + 1);
             lv_add_row(
                 ui.h_lv_mods,
                 i as i32,
-                &[&row.disc.name, &status_txt],
+                &[&row.disc.name, &order_txt, &status_txt],
                 enabled,
             );
         }
         SIMPLE_SUPPRESS_LV.store(false, Ordering::SeqCst);
-        let has_sel = lv_selected(ui.h_lv_mods).is_some();
-        EnableWindow(ui.h_btn_config, (has_sel && !self.probe_running) as i32);
+        self.update_selection_buttons(ui);
 
         let wa_ver_tag = detect_wa_version(&self.wa_dir)
             .map(|v| format!("WA {} | ", v))
             .unwrap_or_default();
+        let enabled_names: Vec<String> = self
+            .modules
+            .iter()
+            .filter(|m| self.cfg.is_module_enabled(&m.disc.name))
+            .map(|m| m.disc.name.clone())
+            .collect();
+        let order_tag = if self.cfg.is_custom_load_order(&enabled_names) {
+            " | custom load order"
+        } else {
+            ""
+        };
         set_status(
             ui,
             &format!(
-                "{}{} | {} module(s){}",
+                "{}{} | {} module(s){}{}",
                 wa_ver_tag,
                 self.wa_dir.display(),
                 self.modules.len(),
+                order_tag,
                 if from_cache { " (cached check)" } else { "" }
             ),
         );
@@ -780,7 +831,9 @@ impl SimpleState {
             let _ = ensure_wa_ini_load_wormkit(&self.wa_dir, true);
         }
 
-        let enabled_pairs: Vec<(String, PathBuf)> = discover_wk_modules(&self.wa_dir)
+        let mut discovered = discover_wk_modules(&self.wa_dir);
+        self.cfg.sort_discovered_by_load_order(&mut discovered);
+        let enabled_pairs: Vec<(String, PathBuf)> = discovered
             .into_iter()
             .filter(|m| !m.in_disabled_folder && self.cfg.is_module_enabled(&m.name))
             .map(|m| (m.name, m.path))
@@ -792,6 +845,9 @@ impl SimpleState {
         EnableWindow(ui.h_btn_check, 0);
         EnableWindow(ui.h_btn_replay, 0);
         EnableWindow(ui.h_btn_config, 0);
+        EnableWindow(ui.h_btn_up, 0);
+        EnableWindow(ui.h_btn_down, 0);
+        EnableWindow(ui.h_btn_reset_order, 0);
         EnableWindow(ui.h_btn_play, 0);
         S_TONE.set(BannerTone::Neutral);
         set_text(
@@ -879,7 +935,9 @@ impl SimpleState {
             let _ = write_hkcu_load_wormkit(true);
             let _ = ensure_wa_ini_load_wormkit(&self.wa_dir, true);
         }
-        let enabled_names: Vec<String> = discover_wk_modules(&self.wa_dir)
+        let mut discovered = discover_wk_modules(&self.wa_dir);
+        self.cfg.sort_discovered_by_load_order(&mut discovered);
+        let enabled_names: Vec<String> = discovered
             .into_iter()
             .filter(|m| !m.in_disabled_folder && self.cfg.is_module_enabled(&m.name))
             .map(|m| m.name)
@@ -892,6 +950,9 @@ impl SimpleState {
         EnableWindow(ui.h_btn_check, 0);
         EnableWindow(ui.h_btn_replay, 0);
         EnableWindow(ui.h_btn_config, 0);
+        EnableWindow(ui.h_btn_up, 0);
+        EnableWindow(ui.h_btn_down, 0);
+        EnableWindow(ui.h_btn_reset_order, 0);
         EnableWindow(ui.h_btn_play, 0);
         S_TONE.set(BannerTone::Neutral);
         set_text(
@@ -934,6 +995,62 @@ impl SimpleState {
         });
     }
 
+    unsafe fn update_selection_buttons(&self, ui: &SimpleUi) {
+        let sel = lv_selected(ui.h_lv_mods);
+        let active = !self.probe_running;
+        EnableWindow(ui.h_btn_config, (active && sel.is_some()) as i32);
+        EnableWindow(
+            ui.h_btn_up,
+            (active && sel.map(|i| i > 0).unwrap_or(false)) as i32,
+        );
+        EnableWindow(
+            ui.h_btn_down,
+            (active
+                && sel
+                    .map(|i| i + 1 < self.modules.len())
+                    .unwrap_or(false)) as i32,
+        );
+        EnableWindow(
+            ui.h_btn_reset_order,
+            (active && !self.cfg.current_profile().load_order.is_empty()) as i32,
+        );
+    }
+
+    unsafe fn move_selected_module(&mut self, ui: &SimpleUi, delta: isize) {
+        let Some(idx) = lv_selected(ui.h_lv_mods) else {
+            return;
+        };
+        let names: Vec<String> = self.modules.iter().map(|m| m.disc.name.clone()).collect();
+        let Some(name) = names.get(idx).cloned() else {
+            return;
+        };
+        if self.cfg.move_module_in_order(&names, &name, delta) {
+            let _ = self.cfg.save(&self.wa_dir);
+            let new_idx = (idx as isize + delta) as i32;
+            self.rescan(ui);
+            SIMPLE_SUPPRESS_LV.store(true, Ordering::SeqCst);
+            lv_select_row(ui.h_lv_mods, new_idx);
+            SIMPLE_SUPPRESS_LV.store(false, Ordering::SeqCst);
+            self.update_selection_buttons(ui);
+            set_status(
+                ui,
+                &format!(
+                    "Moved {} to position #{} — Launch WA will load modules in this order.",
+                    name,
+                    new_idx + 1
+                ),
+            );
+        }
+    }
+
+    unsafe fn reset_order(&mut self, ui: &SimpleUi) {
+        if self.cfg.reset_load_order() {
+            let _ = self.cfg.save(&self.wa_dir);
+            self.rescan(ui);
+            set_status(ui, "Reset module load order to default (alphabetical).");
+        }
+    }
+
     unsafe fn play(&mut self, ui: &SimpleUi, skip_confirm: bool) -> SimpleModal {
         let wa_exe = self.wa_dir.join("WA.exe");
         if !wa_exe.is_file() {
@@ -972,27 +1089,59 @@ impl SimpleState {
         let enabled_names: Vec<String> = self
             .modules
             .iter()
-            .filter(|m| !m.disc.in_disabled_folder && self.cfg.is_module_enabled(&m.disc.name))
+            .filter(|m| {
+                let on_disk = self.cfg.launch_backend == LaunchBackend::StandardStaging
+                    || !m.disc.in_disabled_folder;
+                on_disk && self.cfg.is_module_enabled(&m.disc.name)
+            })
             .map(|m| m.disc.name.clone())
             .collect();
+        let has_custom_order = self.cfg.is_custom_load_order(&enabled_names);
+        let order_arg = if has_custom_order {
+            Some(enabled_names.as_slice())
+        } else {
+            None
+        };
 
         let res = match self.cfg.launch_backend {
-            LaunchBackend::StandardStaging => {
+            LaunchBackend::StandardStaging if !has_custom_order => {
                 let _ = apply_staging_on_disk(&self.wa_dir, &self.cfg);
                 launch_wa_standard(&self.wa_dir, &args)
+            }
+            LaunchBackend::StandardStaging => {
+                let _ = apply_staging_on_disk(&self.wa_dir, &self.cfg);
+                launch_wa_with_monitor(
+                    &self.wa_dir,
+                    &args,
+                    ProbeMode::Filter,
+                    Some(&enabled_names),
+                    order_arg,
+                    None,
+                )
             }
             LaunchBackend::InMemoryFilter => launch_wa_with_monitor(
                 &self.wa_dir,
                 &args,
                 ProbeMode::Filter,
                 Some(&enabled_names),
+                order_arg,
                 None,
             ),
         };
 
         match res {
             Ok(pid) => {
-                set_status(ui, &format!("Worms Armageddon launched (PID {})!", pid));
+                if has_custom_order {
+                    set_status(
+                        ui,
+                        &format!(
+                            "Worms Armageddon launched (PID {}) with custom load order!",
+                            pid
+                        ),
+                    );
+                } else {
+                    set_status(ui, &format!("Worms Armageddon launched (PID {})!", pid));
+                }
                 SimpleModal::None
             }
             Err(e) => SimpleModal::Message {
@@ -1744,8 +1893,49 @@ unsafe extern "system" fn simple_wndproc(
             let ex = LVS_EX_CHECKBOXES | LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES;
             SendMessageW(h_lv_mods, LVM_SETEXTENDEDLISTVIEWSTYLE, ex as WPARAM, ex as LPARAM);
             SendMessageW(h_lv_mods, WM_SETFONT, font as WPARAM, 1);
-            lv_add_col(h_lv_mods, 0, "WormKit Module", 210);
-            lv_add_col(h_lv_mods, 1, "Compatibility Status", 340);
+            lv_add_col(h_lv_mods, 0, "WormKit Module", 200);
+            lv_add_col(h_lv_mods, 1, "#", 34);
+            lv_add_col(h_lv_mods, 2, "Compatibility Status", 316);
+
+            let h_lbl_order = create_ctrl(
+                "STATIC",
+                "Load Order:",
+                WS_CHILD | WS_VISIBLE,
+                0,
+                hwnd,
+                SID_LBL_ORDER,
+                font,
+            );
+            let h_btn_up = create_ctrl(
+                "BUTTON",
+                "Move Up",
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                0,
+                hwnd,
+                SID_BTN_MOVE_UP,
+                font,
+            );
+            let h_btn_down = create_ctrl(
+                "BUTTON",
+                "Move Down",
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                0,
+                hwnd,
+                SID_BTN_MOVE_DOWN,
+                font,
+            );
+            let h_btn_reset_order = create_ctrl(
+                "BUTTON",
+                "Reset Order",
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                0,
+                hwnd,
+                SID_BTN_RESET_ORDER,
+                font,
+            );
+            EnableWindow(h_btn_up, 0);
+            EnableWindow(h_btn_down, 0);
+            EnableWindow(h_btn_reset_order, 0);
 
             let h_btn_check = create_ctrl(
                 "BUTTON",
@@ -1815,6 +2005,10 @@ unsafe extern "system" fn simple_wndproc(
                 h_btn_browse,
                 h_lbl_banner,
                 h_lv_mods,
+                h_lbl_order,
+                h_btn_up,
+                h_btn_down,
+                h_btn_reset_order,
                 h_btn_check,
                 h_btn_replay,
                 h_btn_config,
@@ -1956,16 +2150,13 @@ unsafe extern "system" fn simple_wndproc(
                 } else if (nmlv.uChanged & LVIF_STATE) != 0
                     && ((nmlv.uNewState ^ nmlv.uOldState) & LVIS_SELECTED) != 0
                 {
-                    let can_cfg = S_APP.with(|cell| {
-                        cell.try_borrow()
-                            .ok()
-                            .and_then(|b| b.as_ref().map(|st| !st.probe_running))
-                            .unwrap_or(false)
+                    S_APP.with(|cell| {
+                        if let Ok(b) = cell.try_borrow() {
+                            if let Some(st) = b.as_ref() {
+                                st.update_selection_buttons(&ui);
+                            }
+                        }
                     });
-                    EnableWindow(
-                        ui.h_btn_config,
-                        (can_cfg && lv_selected(ui.h_lv_mods).is_some()) as i32,
-                    );
                 }
             } else if hdr.idFrom == SID_LV_MODULES as usize && hdr.code == NM_DBLCLK {
                 let modal = S_APP.with(|cell| {
@@ -2038,6 +2229,18 @@ unsafe extern "system" fn simple_wndproc(
                                 flags: MB_OK | MB_ICONINFORMATION,
                             }
                         }
+                    }
+                    SID_BTN_MOVE_UP => {
+                        st.move_selected_module(&ui, -1);
+                        SimpleModal::None
+                    }
+                    SID_BTN_MOVE_DOWN => {
+                        st.move_selected_module(&ui, 1);
+                        SimpleModal::None
+                    }
+                    SID_BTN_RESET_ORDER => {
+                        st.reset_order(&ui);
+                        SimpleModal::None
                     }
                     SID_BTN_PLAY => st.play(&ui, false),
                     SID_BTN_ADVANCED if ui.allow_switch_advanced => {

@@ -1,6 +1,7 @@
 /target
 /dist
 /.wkmanager
+/tmp
 /test_fixtures
 *.pdb
 *.exp

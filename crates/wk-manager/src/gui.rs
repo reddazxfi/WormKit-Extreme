@@ -53,7 +53,8 @@ use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, 
 use windows_sys::Win32::UI::Controls::{
     InitCommonControlsEx, ICC_LISTVIEW_CLASSES, ICC_STANDARD_CLASSES, ICC_TAB_CLASSES,
     INITCOMMONCONTROLSEX, LVCF_FMT, LVCF_SUBITEM, LVCF_TEXT, LVCF_WIDTH, LVCFMT_LEFT, LVCOLUMNW,
-    LVIF_STATE, LVIF_TEXT, LVITEMW, LVM_DELETEALLITEMS, LVM_GETITEMSTATE, LVM_GETNEXTITEM,
+    LVIF_STATE, LVIF_TEXT, LVIS_FOCUSED, LVIS_SELECTED, LVITEMW, LVM_DELETEALLITEMS,
+    LVM_GETITEMSTATE, LVM_GETNEXTITEM,
     LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEMSTATE,
     LVM_SETITEMTEXTW, LVNI_SELECTED, LVN_ITEMCHANGED, LVS_EX_CHECKBOXES, LVS_EX_FULLROWSELECT,
     LVS_EX_GRIDLINES, LVS_REPORT, LVS_SHOWSELALWAYS, LVS_SINGLESEL, NMHDR, NMLISTVIEW,
@@ -122,6 +123,9 @@ pub const ID_BTN_ENABLE_ALL: isize = 202;
 pub const ID_BTN_DISABLE_CONFLICTS: isize = 203;
 pub const ID_BTN_CONFIG_SELECTED: isize = 204;
 pub const ID_BTN_REFRESH: isize = 205;
+pub const ID_BTN_MOVE_UP: isize = 206;
+pub const ID_BTN_MOVE_DOWN: isize = 207;
+pub const ID_BTN_RESET_ORDER: isize = 208;
 
 // Tab 1 (Conflicts & Hooks)
 pub const ID_LV_FINDINGS: isize = 301;
@@ -192,6 +196,9 @@ struct UiHandles {
     h_btn_en_all: HWND,
     h_btn_dis_conf: HWND,
     h_btn_cfg_sel: HWND,
+    h_btn_move_up: HWND,
+    h_btn_move_down: HWND,
+    h_btn_reset_order: HWND,
     h_btn_refresh: HWND,
     // Tab 1
     h_lv_findings: HWND,
@@ -476,6 +483,27 @@ unsafe fn lv_is_checked(lv: HWND, row: i32) -> bool {
     (state >> 12) == 2
 }
 
+unsafe fn lv_select_row(lv: HWND, row: i32) {
+    let st_item = LVITEMW {
+        mask: LVIF_STATE,
+        iItem: row,
+        iSubItem: 0,
+        state: LVIS_SELECTED | LVIS_FOCUSED,
+        stateMask: LVIS_SELECTED | LVIS_FOCUSED,
+        pszText: ptr::null_mut(),
+        cchTextMax: 0,
+        iImage: 0,
+        lParam: 0,
+        iIndent: 0,
+        iGroupId: 0,
+        cColumns: 0,
+        puColumns: ptr::null_mut(),
+        piColFmt: ptr::null_mut(),
+        iGroup: 0,
+    };
+    SendMessageW(lv, LVM_SETITEMSTATE, row as WPARAM, &st_item as *const _ as LPARAM);
+}
+
 unsafe fn lv_selected_row(lv: HWND) -> Option<usize> {
     let idx = SendMessageW(lv, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as LPARAM) as isize;
     if idx >= 0 {
@@ -740,6 +768,9 @@ impl UiHandles {
         MoveWindow(self.h_btn_en_all, ix, by0, 96, 26, 0);
         MoveWindow(self.h_btn_dis_conf, ix + 102, by0, 134, 26, 0);
         MoveWindow(self.h_btn_cfg_sel, ix + 242, by0, 120, 26, 0);
+        MoveWindow(self.h_btn_move_up, ix + 372, by0, 74, 26, 0);
+        MoveWindow(self.h_btn_move_down, ix + 452, by0, 86, 26, 0);
+        MoveWindow(self.h_btn_reset_order, ix + 544, by0, 90, 26, 0);
         MoveWindow(self.h_btn_refresh, ix + iw - 90, by0, 90, 26, 0);
 
         // Tab 1 — Conflicts & Hooks
@@ -834,7 +865,8 @@ impl AppData {
     }
 
     unsafe fn rescan_modules_and_cache(&mut self, ui: &UiHandles) {
-        let discovered = discover_wk_modules(&self.wa_dir);
+        let mut discovered = discover_wk_modules(&self.wa_dir);
+        self.cfg.sort_discovered_by_load_order(&mut discovered);
         let mut runtime_map: BTreeMap<String, Vec<String>> = BTreeMap::new();
         if let Some(rep) = &self.analysis.combined_report {
             for c in &rep.config_accesses {
@@ -1010,11 +1042,13 @@ impl AppData {
                     }
                 });
 
+            let order_str = format!("{}", i + 1);
             lv_add_row(
                 ui.h_lv_mods,
                 i as i32,
                 &[
                     &row.disc.name,
+                    &order_str,
                     status_str,
                     &hook_count,
                     &cfg_str,
@@ -1026,6 +1060,58 @@ impl AppData {
         }
 
         SUPPRESS_LV_NOTIFY.store(false, Ordering::SeqCst);
+        self.update_order_buttons(ui);
+    }
+
+    unsafe fn update_order_buttons(&self, ui: &UiHandles) {
+        let sel = lv_selected_row(ui.h_lv_mods);
+        EnableWindow(
+            ui.h_btn_move_up,
+            sel.map(|i| i > 0).unwrap_or(false) as i32,
+        );
+        EnableWindow(
+            ui.h_btn_move_down,
+            sel.map(|i| i + 1 < self.modules.len()).unwrap_or(false) as i32,
+        );
+        EnableWindow(
+            ui.h_btn_reset_order,
+            (!self.cfg.current_profile().load_order.is_empty()) as i32,
+        );
+    }
+
+    unsafe fn move_selected_module(&mut self, ui: &UiHandles, delta: isize) {
+        let Some(idx) = lv_selected_row(ui.h_lv_mods) else {
+            return;
+        };
+        let names: Vec<String> = self.modules.iter().map(|m| m.disc.name.clone()).collect();
+        let Some(name) = names.get(idx).cloned() else {
+            return;
+        };
+        if self.cfg.move_module_in_order(&names, &name, delta) {
+            let _ = self.cfg.save(&self.wa_dir);
+            let new_idx = (idx as isize + delta) as i32;
+            self.rescan_modules_and_cache(ui);
+            SUPPRESS_LV_NOTIFY.store(true, Ordering::SeqCst);
+            lv_select_row(ui.h_lv_mods, new_idx);
+            SUPPRESS_LV_NOTIFY.store(false, Ordering::SeqCst);
+            self.update_order_buttons(ui);
+            set_status(
+                ui,
+                &format!(
+                    "Moved {} to load order #{} — Play WA & Analyze will use this order (no files renamed).",
+                    name,
+                    new_idx + 1
+                ),
+            );
+        }
+    }
+
+    unsafe fn reset_order(&mut self, ui: &UiHandles) {
+        if self.cfg.reset_load_order() {
+            let _ = self.cfg.save(&self.wa_dir);
+            self.rescan_modules_and_cache(ui);
+            set_status(ui, "Reset module load order to default (alphabetical).");
+        }
     }
 
     unsafe fn refresh_conflicts_tab(&self, ui: &UiHandles) {
@@ -1381,6 +1467,9 @@ impl AppData {
             ui.h_btn_en_all,
             ui.h_btn_dis_conf,
             ui.h_btn_cfg_sel,
+            ui.h_btn_move_up,
+            ui.h_btn_move_down,
+            ui.h_btn_reset_order,
             ui.h_btn_refresh,
         ] {
             sw(h, tab == 0);
@@ -1448,7 +1537,9 @@ impl AppData {
             let _ = ensure_wa_ini_load_wormkit(&self.wa_dir, true);
         }
 
-        let enabled_pairs: Vec<(String, PathBuf)> = discover_wk_modules(&self.wa_dir)
+        let mut discovered = discover_wk_modules(&self.wa_dir);
+        self.cfg.sort_discovered_by_load_order(&mut discovered);
+        let enabled_pairs: Vec<(String, PathBuf)> = discovered
             .into_iter()
             .filter(|m| !m.in_disabled_folder && self.cfg.is_module_enabled(&m.name))
             .map(|m| (m.name, m.path))
@@ -1556,7 +1647,9 @@ impl AppData {
             let _ = write_hkcu_load_wormkit(true);
             let _ = ensure_wa_ini_load_wormkit(&self.wa_dir, true);
         }
-        let enabled_names: Vec<String> = discover_wk_modules(&self.wa_dir)
+        let mut discovered = discover_wk_modules(&self.wa_dir);
+        self.cfg.sort_discovered_by_load_order(&mut discovered);
+        let enabled_names: Vec<String> = discovered
             .into_iter()
             .filter(|m| !m.in_disabled_folder && self.cfg.is_module_enabled(&m.name))
             .map(|m| m.name)
@@ -1670,10 +1763,16 @@ impl AppData {
             .filter(|m| self.cfg.is_module_enabled(&m.disc.name))
             .map(|m| m.disc.name.clone())
             .collect();
+        let has_custom_order = self.cfg.is_custom_load_order(&enabled_names);
+        let order_arg = if has_custom_order {
+            Some(enabled_names.as_slice())
+        } else {
+            None
+        };
 
         let mut staging_warn = None;
         let launch_res = match self.cfg.launch_backend {
-            LaunchBackend::StandardStaging if !self.cfg.enable_watchdog => {
+            LaunchBackend::StandardStaging if !self.cfg.enable_watchdog && !has_custom_order => {
                 let warnings = apply_staging_on_disk(&self.wa_dir, &self.cfg);
                 if !warnings.is_empty() {
                     staging_warn = Some(warnings.join("\n"));
@@ -1685,13 +1784,22 @@ impl AppData {
                 if !warnings.is_empty() {
                     staging_warn = Some(warnings.join("\n"));
                 }
-                let log = default_watchdog_log_path(&self.wa_dir);
+                let log = if self.cfg.enable_watchdog {
+                    Some(default_watchdog_log_path(&self.wa_dir))
+                } else {
+                    None
+                };
                 launch_wa_with_monitor(
                     &self.wa_dir,
                     &extra_args,
-                    ProbeMode::Watchdog,
+                    if self.cfg.enable_watchdog {
+                        ProbeMode::Watchdog
+                    } else {
+                        ProbeMode::Filter
+                    },
                     Some(&enabled_names),
-                    Some(&log),
+                    order_arg,
+                    log.as_deref(),
                 )
             }
             LaunchBackend::InMemoryFilter => {
@@ -1709,6 +1817,7 @@ impl AppData {
                         ProbeMode::Filter
                     },
                     Some(&enabled_names),
+                    order_arg,
                     log.as_deref(),
                 )
             }
@@ -1716,7 +1825,14 @@ impl AppData {
 
         match launch_res {
             Ok(pid) => {
-                set_status(ui, &format!("Launched WA.exe (PID {})", pid));
+                if has_custom_order {
+                    set_status(
+                        ui,
+                        &format!("Launched WA.exe (PID {}) with custom load order", pid),
+                    );
+                } else {
+                    set_status(ui, &format!("Launched WA.exe (PID {})", pid));
+                }
                 if let Some(w) = staging_warn {
                     DeferredModal::Message {
                         title: "Staging Warning".into(),
@@ -2017,12 +2133,13 @@ unsafe extern "system" fn main_wndproc(
 
             // Tab 0 — Modules
             let h_lv_mods = create_listview(hwnd, ID_LV_MODULES, true, font);
-            lv_add_col(h_lv_mods, 0, "Module", 185);
-            lv_add_col(h_lv_mods, 1, "Status", 95);
-            lv_add_col(h_lv_mods, 2, "Hooks", 58);
-            lv_add_col(h_lv_mods, 3, "Config (.ini)", 145);
-            lv_add_col(h_lv_mods, 4, "Size", 68);
-            lv_add_col(h_lv_mods, 5, "Info", 290);
+            lv_add_col(h_lv_mods, 0, "Module", 180);
+            lv_add_col(h_lv_mods, 1, "#", 34);
+            lv_add_col(h_lv_mods, 2, "Status", 95);
+            lv_add_col(h_lv_mods, 3, "Hooks", 56);
+            lv_add_col(h_lv_mods, 4, "Config (.ini)", 140);
+            lv_add_col(h_lv_mods, 5, "Size", 64);
+            lv_add_col(h_lv_mods, 6, "Info", 270);
 
             let h_btn_en_all = create_ctrl(
                 "BUTTON",
@@ -2063,6 +2180,48 @@ unsafe extern "system" fn main_wndproc(
                 ID_BTN_CONFIG_SELECTED,
                 font,
             );
+            let h_btn_move_up = create_ctrl(
+                "BUTTON",
+                "Move Up",
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                0,
+                0,
+                0,
+                74,
+                26,
+                hwnd,
+                ID_BTN_MOVE_UP,
+                font,
+            );
+            let h_btn_move_down = create_ctrl(
+                "BUTTON",
+                "Move Down",
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                0,
+                0,
+                0,
+                86,
+                26,
+                hwnd,
+                ID_BTN_MOVE_DOWN,
+                font,
+            );
+            let h_btn_reset_order = create_ctrl(
+                "BUTTON",
+                "Reset Order",
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                0,
+                0,
+                0,
+                90,
+                26,
+                hwnd,
+                ID_BTN_RESET_ORDER,
+                font,
+            );
+            EnableWindow(h_btn_move_up, 0);
+            EnableWindow(h_btn_move_down, 0);
+            EnableWindow(h_btn_reset_order, 0);
             let h_btn_refresh = create_ctrl(
                 "BUTTON",
                 "Refresh",
@@ -2570,6 +2729,9 @@ unsafe extern "system" fn main_wndproc(
                 h_btn_en_all,
                 h_btn_dis_conf,
                 h_btn_cfg_sel,
+                h_btn_move_up,
+                h_btn_move_down,
+                h_btn_reset_order,
                 h_btn_refresh,
                 h_lv_findings,
                 h_lv_hooks,
@@ -2866,6 +3028,16 @@ unsafe extern "system" fn main_wndproc(
                             );
                         }
                     });
+                } else if (nmlv.uChanged & LVIF_STATE) != 0
+                    && ((nmlv.uNewState ^ nmlv.uOldState) & LVIS_SELECTED) != 0
+                {
+                    APP.with(|cell| {
+                        if let Ok(b) = cell.try_borrow() {
+                            if let Some(st) = b.as_ref() {
+                                st.update_order_buttons(&ui);
+                            }
+                        }
+                    });
                 }
             } else if hdr.idFrom == ID_LV_INI as usize && hdr.code == LVN_ITEMCHANGED {
                 if SUPPRESS_LV_NOTIFY.load(Ordering::SeqCst) {
@@ -2930,6 +3102,7 @@ unsafe extern "system" fn main_wndproc(
                         st.cfg.profiles.push(Profile {
                             name: name.clone(),
                             disabled_modules: cur.disabled_modules,
+                            load_order: cur.load_order,
                             extra_args: cur.extra_args,
                         });
                         st.cfg.active_profile = name;
@@ -2960,6 +3133,18 @@ unsafe extern "system" fn main_wndproc(
                                 st.switch_tab(&ui, 2);
                             }
                         }
+                        DeferredModal::None
+                    }
+                    ID_BTN_MOVE_UP => {
+                        st.move_selected_module(&ui, -1);
+                        DeferredModal::None
+                    }
+                    ID_BTN_MOVE_DOWN => {
+                        st.move_selected_module(&ui, 1);
+                        DeferredModal::None
+                    }
+                    ID_BTN_RESET_ORDER => {
+                        st.reset_order(&ui);
                         DeferredModal::None
                     }
                     ID_BTN_REFRESH => {

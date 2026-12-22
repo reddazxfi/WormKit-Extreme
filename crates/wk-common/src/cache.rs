@@ -14,6 +14,8 @@ use std::path::{Path, PathBuf};
 pub struct CacheFingerprint {
     pub wa_sha256: String,
     pub modules: Vec<(String, String)>,
+    #[serde(default)]
+    pub load_order: Vec<String>,
     pub config_hashes: Vec<(String, String)>,
     pub launch_backend: LaunchBackend,
     pub deep_scan: bool,
@@ -44,6 +46,7 @@ pub fn compute_fingerprint(
             cfg_paths.insert(cp);
         }
     }
+    let load_order: Vec<String> = modules.iter().map(|(n, _)| n.clone()).collect();
     modules.sort();
 
     let mut config_hashes = Vec::new();
@@ -62,6 +65,7 @@ pub fn compute_fingerprint(
     Ok(CacheFingerprint {
         wa_sha256,
         modules,
+        load_order,
         config_hashes,
         launch_backend,
         deep_scan,

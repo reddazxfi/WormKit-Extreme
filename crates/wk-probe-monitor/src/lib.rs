@@ -10,7 +10,7 @@ use core::ffi::c_void;
 use core::ptr;
 use hook_x86::{install_detour, NtProtectVirtualMemoryFn};
 use snapshot::{snapshot_module, ImageSnapshot};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::OsString;
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -255,6 +255,7 @@ struct MonitorConfig {
     replay_log_path: Option<String>,
     isolated_module: Option<String>,
     allow_list: Option<BTreeSet<String>>,
+    load_order: Vec<String>,
     quiescence_ms: u64,
     max_wait_ms: u64,
 }
@@ -268,6 +269,8 @@ struct MonitorState {
     wa_snap: Option<ImageSnapshot>,
     pipe_handle: usize,
     wk_find_handles: BTreeSet<usize>,
+    pending_find_a: BTreeMap<usize, VecDeque<WIN32_FIND_DATAA>>,
+    pending_find_w: BTreeMap<usize, VecDeque<WIN32_FIND_DATAW>>,
     loaded_wk: Vec<LoadedModuleRecord>,
     current_loading_module: Option<String>,
     pending_writes: Vec<PendingWrite>,
@@ -1174,6 +1177,13 @@ unsafe fn cstr_w(p: *const u16) -> String {
     OsString::from_wide(&v).to_string_lossy().into_owned()
 }
 
+fn load_order_rank(load_order: &[String], lower_name: &str) -> usize {
+    load_order
+        .iter()
+        .position(|o| o == lower_name)
+        .unwrap_or(usize::MAX)
+}
+
 unsafe extern "system" fn hook_find_first_a(
     pattern: *const u8,
     data: *mut WIN32_FIND_DATAA,
@@ -1211,6 +1221,42 @@ unsafe extern "system" fn hook_find_first_a(
     let Some(orig_next) = ORIG_FIND_NEXT_A else {
         return h;
     };
+
+    // Custom load order: drain all matching entries, filter, sort by load_order, and buffer them.
+    if !st.cfg.load_order.is_empty() {
+        let mut collected: Vec<(usize, String, WIN32_FIND_DATAA)> = Vec::new();
+        loop {
+            let name = cstr_a((*data).cFileName.as_ptr() as *const u8);
+            if should_allow_wk_name(&st, &name) {
+                let lower = name.to_ascii_lowercase();
+                let rank = load_order_rank(&st.cfg.load_order, &lower);
+                collected.push((rank, lower, ptr::read(data)));
+            }
+            if orig_next(h, data) == 0 {
+                break;
+            }
+        }
+        if collected.is_empty() {
+            st.wk_find_handles.remove(&(h as usize));
+            WK_SCAN_FINISHED.store(true, Ordering::SeqCst);
+            if let Some(fc) = ORIG_FIND_CLOSE {
+                fc(h);
+            } else {
+                FindClose(h);
+            }
+            SetLastError(ERROR_FILE_NOT_FOUND);
+            return INVALID_HANDLE_VALUE;
+        }
+        collected.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let mut queue: VecDeque<WIN32_FIND_DATAA> =
+            collected.into_iter().map(|(_, _, entry)| entry).collect();
+        if let Some(first) = queue.pop_front() {
+            ptr::write(data, first);
+        }
+        st.pending_find_a.insert(h as usize, queue);
+        return h;
+    }
+
     loop {
         let name = cstr_a((*data).cFileName.as_ptr() as *const u8);
         if should_allow_wk_name(&st, &name) {
@@ -1232,6 +1278,25 @@ unsafe extern "system" fn hook_find_first_a(
 }
 
 unsafe extern "system" fn hook_find_next_a(h: HANDLE, data: *mut WIN32_FIND_DATAA) -> BOOL {
+    if !data.is_null() {
+        if let Some(_g) = HookGuard::enter() {
+            if let Some(m) = STATE.get() {
+                if let Ok(mut st) = m.lock() {
+                    if let Some(queue) = st.pending_find_a.get_mut(&(h as usize)) {
+                        if let Some(next) = queue.pop_front() {
+                            ptr::write(data, next);
+                            return 1;
+                        } else {
+                            st.pending_find_a.remove(&(h as usize));
+                            SetLastError(ERROR_NO_MORE_FILES);
+                            return 0;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let orig = ORIG_FIND_NEXT_A.unwrap();
     let ok = orig(h, data);
     if ok == 0 || data.is_null() {
@@ -1297,6 +1362,41 @@ unsafe extern "system" fn hook_find_first_w(
     let Some(orig_next) = ORIG_FIND_NEXT_W else {
         return h;
     };
+
+    if !st.cfg.load_order.is_empty() {
+        let mut collected: Vec<(usize, String, WIN32_FIND_DATAW)> = Vec::new();
+        loop {
+            let name = cstr_w((*data).cFileName.as_ptr());
+            if should_allow_wk_name(&st, &name) {
+                let lower = name.to_ascii_lowercase();
+                let rank = load_order_rank(&st.cfg.load_order, &lower);
+                collected.push((rank, lower, ptr::read(data)));
+            }
+            if orig_next(h, data) == 0 {
+                break;
+            }
+        }
+        if collected.is_empty() {
+            st.wk_find_handles.remove(&(h as usize));
+            WK_SCAN_FINISHED.store(true, Ordering::SeqCst);
+            if let Some(fc) = ORIG_FIND_CLOSE {
+                fc(h);
+            } else {
+                FindClose(h);
+            }
+            SetLastError(ERROR_FILE_NOT_FOUND);
+            return INVALID_HANDLE_VALUE;
+        }
+        collected.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let mut queue: VecDeque<WIN32_FIND_DATAW> =
+            collected.into_iter().map(|(_, _, entry)| entry).collect();
+        if let Some(first) = queue.pop_front() {
+            ptr::write(data, first);
+        }
+        st.pending_find_w.insert(h as usize, queue);
+        return h;
+    }
+
     loop {
         let name = cstr_w((*data).cFileName.as_ptr());
         if should_allow_wk_name(&st, &name) {
@@ -1317,6 +1417,25 @@ unsafe extern "system" fn hook_find_first_w(
 }
 
 unsafe extern "system" fn hook_find_next_w(h: HANDLE, data: *mut WIN32_FIND_DATAW) -> BOOL {
+    if !data.is_null() {
+        if let Some(_g) = HookGuard::enter() {
+            if let Some(m) = STATE.get() {
+                if let Ok(mut st) = m.lock() {
+                    if let Some(queue) = st.pending_find_w.get_mut(&(h as usize)) {
+                        if let Some(next) = queue.pop_front() {
+                            ptr::write(data, next);
+                            return 1;
+                        } else {
+                            st.pending_find_w.remove(&(h as usize));
+                            SetLastError(ERROR_NO_MORE_FILES);
+                            return 0;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let orig = ORIG_FIND_NEXT_W.unwrap();
     let ok = orig(h, data);
     if ok == 0 || data.is_null() {
@@ -1351,6 +1470,8 @@ unsafe extern "system" fn hook_find_close(h: HANDLE) -> BOOL {
         if let Some(m) = STATE.get() {
             // Blocking lock so WK_SCAN_FINISHED is NEVER silently dropped under contention!
             if let Ok(mut st) = m.lock() {
+                st.pending_find_a.remove(&(h as usize));
+                st.pending_find_w.remove(&(h as usize));
                 if st.wk_find_handles.remove(&(h as usize)) {
                     WK_SCAN_FINISHED.store(true, Ordering::SeqCst);
                 }
@@ -2054,6 +2175,15 @@ fn read_config_from_env() -> MonitorConfig {
             .filter(|p| !p.is_empty())
             .collect::<BTreeSet<String>>()
     });
+    let load_order = std::env::var("WKEX_LOAD_ORDER")
+        .ok()
+        .map(|s| {
+            s.split(';')
+                .map(|p| p.trim().to_ascii_lowercase())
+                .filter(|p| !p.is_empty())
+                .collect::<Vec<String>>()
+        })
+        .unwrap_or_default();
     let quiescence_ms = std::env::var("WKEX_QUIESCENCE_MS")
         .ok()
         .and_then(|s| s.parse().ok())
@@ -2070,6 +2200,7 @@ fn read_config_from_env() -> MonitorConfig {
         replay_log_path,
         isolated_module,
         allow_list,
+        load_order,
         quiescence_ms,
         max_wait_ms,
     }
@@ -2223,6 +2354,8 @@ unsafe fn init_monitor(hinst: HINSTANCE) {
         wa_snap,
         pipe_handle,
         wk_find_handles: BTreeSet::new(),
+        pending_find_a: BTreeMap::new(),
+        pending_find_w: BTreeMap::new(),
         loaded_wk: Vec::new(),
         current_loading_module: None,
         pending_writes: Vec::new(),

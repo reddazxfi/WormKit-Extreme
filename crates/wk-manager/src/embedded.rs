@@ -10,11 +10,17 @@ use wk_common::profiles::META_DIR_NAME;
 static EMBEDDED_DLL: &[u8] = include_bytes!(env!("WK_EMBED_PROBE_DLL"));
 
 pub fn resolve_probe_dll(wa_dir: &Path) -> io::Result<PathBuf> {
+    let abs_wa_dir = if wa_dir.is_relative() {
+        std::env::current_dir().map(|cwd| cwd.join(wa_dir)).unwrap_or_else(|_| wa_dir.to_path_buf())
+    } else {
+        wa_dir.to_path_buf()
+    };
+
     // 1. If built with embedded DLL, extract to `<wa_dir>/.wkmanager/wkProbeMonitor.dll`
     //    (falling back to %TEMP% if wa_dir is read-only!).
     #[cfg(has_embedded_probe_dll)]
     {
-        let preferred = wa_dir.join(META_DIR_NAME).join("wkProbeMonitor.dll");
+        let preferred = abs_wa_dir.join(META_DIR_NAME).join("wkProbeMonitor.dll");
         if ensure_extracted(&preferred, EMBEDDED_DLL).is_ok() {
             return Ok(preferred);
         }
@@ -37,8 +43,8 @@ pub fn resolve_probe_dll(wa_dir: &Path) -> io::Result<PathBuf> {
                 }
             }
         }
-        candidates.push(wa_dir.join("wkProbeMonitor.dll"));
-        candidates.push(wa_dir.join(META_DIR_NAME).join("wkProbeMonitor.dll"));
+        candidates.push(abs_wa_dir.join("wkProbeMonitor.dll"));
+        candidates.push(abs_wa_dir.join(META_DIR_NAME).join("wkProbeMonitor.dll"));
 
         for c in candidates {
             if c.is_file() {

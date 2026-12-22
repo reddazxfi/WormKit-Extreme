@@ -28,6 +28,10 @@ pub struct Profile {
     pub name: String,
     /// Case-insensitive list of disabled wk*.dll filenames.
     pub disabled_modules: Vec<String>,
+    /// Optional explicit load order for wk*.dll modules (case-insensitive).
+    /// Modules not listed here follow alphabetically after ordered ones.
+    #[serde(default)]
+    pub load_order: Vec<String>,
     pub extra_args: String,
 }
 
@@ -93,16 +97,26 @@ impl Default for ManagerConfig {
                         "wkZoom.dll".into(),
                         "wkFow.dll".into(),
                     ],
+                    load_order: Vec::new(),
                     extra_args: String::new(),
                 },
                 Profile {
                     name: "Standard WA / TUS".into(),
-                    disabled_modules: vec!["wkLua.dll".into()],
+                    disabled_modules: vec![
+                        "wkLua.dll".into(),
+                        "wkJellyWorm.dll".into(),
+                        "wkRealTime.dll".into(),
+                        "wkZRealTime.dll".into(),
+                        "wkPx.dll".into(),
+                        "wkProjectX.dll".into(),
+                    ],
+                    load_order: Vec::new(),
                     extra_args: String::new(),
                 },
                 Profile {
                     name: "All Enabled".into(),
                     disabled_modules: Vec::new(),
+                    load_order: Vec::new(),
                     extra_args: String::new(),
                 },
             ],
@@ -162,6 +176,103 @@ impl ManagerConfig {
         if !enabled {
             prof.disabled_modules.push(dll_name.to_string());
         }
+    }
+
+    /// Sort rank for `dll_name` within the active profile's `load_order`.
+    pub fn load_order_rank(&self, dll_name: &str) -> usize {
+        self.current_profile()
+            .load_order
+            .iter()
+            .position(|o| o.eq_ignore_ascii_case(dll_name))
+            .unwrap_or(usize::MAX)
+    }
+
+    /// Sorts a slice of module filenames by the active profile's `load_order`,
+    /// falling back to case-insensitive alphabetical order for unlisted modules.
+    pub fn sort_names_by_load_order(&self, names: &mut [String]) {
+        let order = &self.current_profile().load_order;
+        names.sort_by(|a, b| {
+            let ra = order
+                .iter()
+                .position(|o| o.eq_ignore_ascii_case(a))
+                .unwrap_or(usize::MAX);
+            let rb = order
+                .iter()
+                .position(|o| o.eq_ignore_ascii_case(b))
+                .unwrap_or(usize::MAX);
+            ra.cmp(&rb)
+                .then_with(|| a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()))
+        });
+    }
+
+    /// Sorts discovered modules in-place by the active profile's `load_order`,
+    /// falling back to case-insensitive alphabetical order.
+    pub fn sort_discovered_by_load_order(&self, modules: &mut [DiscoveredModule]) {
+        let order = &self.current_profile().load_order;
+        modules.sort_by(|a, b| {
+            let ra = order
+                .iter()
+                .position(|o| o.eq_ignore_ascii_case(&a.name))
+                .unwrap_or(usize::MAX);
+            let rb = order
+                .iter()
+                .position(|o| o.eq_ignore_ascii_case(&b.name))
+                .unwrap_or(usize::MAX);
+            ra.cmp(&rb).then_with(|| {
+                a.name
+                    .to_ascii_lowercase()
+                    .cmp(&b.name.to_ascii_lowercase())
+            })
+        });
+    }
+
+    /// Returns `true` if `enabled_names` (assumed to already be sorted by `load_order`)
+    /// differs from standard alphabetical order.
+    pub fn is_custom_load_order(&self, enabled_names: &[String]) -> bool {
+        if self.current_profile().load_order.is_empty() || enabled_names.len() < 2 {
+            return false;
+        }
+        let mut alpha = enabled_names.to_vec();
+        alpha.sort_by(|a, b| a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()));
+        !enabled_names
+            .iter()
+            .zip(alpha.iter())
+            .all(|(a, b)| a.eq_ignore_ascii_case(b))
+    }
+
+    /// Moves `dll_name` up (`delta < 0`) or down (`delta > 0`) in the active profile's
+    /// `load_order`, normalized against the currently displayed `current_names` list.
+    /// Returns `true` if the order changed.
+    pub fn move_module_in_order(
+        &mut self,
+        current_names: &[String],
+        dll_name: &str,
+        delta: isize,
+    ) -> bool {
+        if delta == 0 || current_names.len() < 2 {
+            return false;
+        }
+        let mut ordered = current_names.to_vec();
+        let Some(pos) = ordered.iter().position(|n| n.eq_ignore_ascii_case(dll_name)) else {
+            return false;
+        };
+        let target = pos as isize + delta;
+        if target < 0 || target >= ordered.len() as isize {
+            return false;
+        }
+        ordered.swap(pos, target as usize);
+        self.current_profile_mut().load_order = ordered;
+        true
+    }
+
+    /// Clears custom load order on the active profile (restores alphabetical default).
+    pub fn reset_load_order(&mut self) -> bool {
+        let prof = self.current_profile_mut();
+        if prof.load_order.is_empty() {
+            return false;
+        }
+        prof.load_order.clear();
+        true
     }
 }
 
@@ -282,4 +393,63 @@ pub fn apply_staging_on_disk(wa_dir: &Path, cfg: &ManagerConfig) -> Vec<String> 
     }
 
     warnings
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn load_order_move_sort_and_reset() {
+        let mut cfg = ManagerConfig::default();
+        let initial = vec![
+            "wkAlpha.dll".to_string(),
+            "wkBeta.dll".to_string(),
+            "wkGamma.dll".to_string(),
+        ];
+        assert!(!cfg.is_custom_load_order(&initial));
+
+        // Move wkGamma up once -> Alpha, Gamma, Beta
+        assert!(cfg.move_module_in_order(&initial, "wkGamma.dll", -1));
+        let mut sorted = initial.clone();
+        cfg.sort_names_by_load_order(&mut sorted);
+        assert_eq!(sorted, vec!["wkAlpha.dll", "wkGamma.dll", "wkBeta.dll"]);
+        assert!(cfg.is_custom_load_order(&sorted));
+
+        // Boundary moves are no-ops
+        assert!(!cfg.move_module_in_order(&sorted, "wkAlpha.dll", -1));
+        assert!(!cfg.move_module_in_order(&sorted, "wkBeta.dll", 1));
+
+        // Unknown/new modules appear after explicitly ordered ones alphabetically
+        let mut with_new = vec![
+            "wkZed.dll".to_string(),
+            "wkBeta.dll".to_string(),
+            "wkAaron.dll".to_string(),
+            "wkGamma.dll".to_string(),
+        ];
+        cfg.sort_names_by_load_order(&mut with_new);
+        assert_eq!(
+            with_new,
+            vec!["wkGamma.dll", "wkBeta.dll", "wkAaron.dll", "wkZed.dll"]
+        );
+
+        // Reset clears custom order
+        assert!(cfg.reset_load_order());
+        assert!(!cfg.reset_load_order());
+        let mut after_reset = initial.clone();
+        cfg.sort_names_by_load_order(&mut after_reset);
+        assert_eq!(after_reset, initial);
+        assert!(!cfg.is_custom_load_order(&after_reset));
+    }
+
+    #[test]
+    fn legacy_profile_json_without_load_order_deserializes() {
+        let raw = r#"{
+            "name": "Legacy",
+            "disabled_modules": ["wkFoo.dll"],
+            "extra_args": ""
+        }"#;
+        let prof: Profile = serde_json::from_str(raw).unwrap();
+        assert!(prof.load_order.is_empty());
+    }
 }

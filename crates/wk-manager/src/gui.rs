@@ -40,9 +40,10 @@ use wk_common::schemas::{
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    CreateFontIndirectW, DeleteObject, GetStockObject, GetSysColor, GetSysColorBrush, RedrawWindow,
-    SetBkColor, COLOR_BTNFACE, COLOR_WINDOW, DEFAULT_GUI_FONT, HBRUSH, HDC, HFONT, LOGFONTW,
-    RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, RDW_UPDATENOW,
+    CreateFontIndirectW, DeleteObject, GetDC, GetDeviceCaps, GetStockObject, GetSysColor,
+    GetSysColorBrush, RedrawWindow, ReleaseDC, SetBkColor, COLOR_BTNFACE, COLOR_WINDOW,
+    DEFAULT_GUI_FONT, HBRUSH, HDC, HFONT, LOGFONTW, LOGPIXELSY, RDW_ALLCHILDREN, RDW_ERASE,
+    RDW_INVALIDATE, RDW_UPDATENOW,
 };
 use windows_sys::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_APARTMENTTHREADED};
 use windows_sys::Win32::System::DataExchange::{
@@ -179,6 +180,7 @@ static INITIAL_WA_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
 #[derive(Clone, Copy)]
 struct UiHandles {
     hwnd: HWND,
+    dpi: u32,
     font: HFONT,
     // Top bar
     h_edit_dir: HWND,
@@ -392,6 +394,21 @@ unsafe fn create_listview(parent: HWND, id: isize, checkboxes: bool, font: HFONT
     SendMessageW(hwnd, LVM_SETEXTENDEDLISTVIEWSTYLE, ex as WPARAM, ex as LPARAM);
     set_font(hwnd, font);
     hwnd
+}
+
+unsafe fn query_system_dpi(hwnd: HWND) -> u32 {
+    let hdc = GetDC(hwnd);
+    if hdc.is_null() {
+        return 96;
+    }
+    let dpi = GetDeviceCaps(hdc, LOGPIXELSY as i32);
+    ReleaseDC(hwnd, hdc);
+    if dpi > 0 { dpi as u32 } else { 96 }
+}
+
+#[inline]
+fn scale_px(dpi: u32, px: i32) -> i32 {
+    ((px as i64 * dpi as i64 + 48) / 96) as i32
 }
 
 unsafe fn lv_add_col(lv: HWND, idx: i32, title: &str, width: i32) {
@@ -623,16 +640,18 @@ unsafe fn capture_key_modal(parent: HWND, prompt: &str) -> Option<u16> {
     };
     RegisterClassW(&wc);
 
+    let dpi = query_system_dpi(parent);
+    let s = |px: i32| scale_px(dpi, px);
     let title = to_wide("Press a Key");
     let hwnd = CreateWindowExW(
         0,
         cls.as_ptr(),
         title.as_ptr(),
         WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
-        360,
-        280,
-        340,
-        120,
+        s(360),
+        s(280),
+        s(340),
+        s(120),
         parent,
         ptr::null_mut(),
         GetModuleHandleW(ptr::null()),
@@ -648,10 +667,10 @@ unsafe fn capture_key_modal(parent: HWND, prompt: &str) -> Option<u16> {
         prompt,
         WS_CHILD | WS_VISIBLE,
         0,
-        16,
-        24,
-        300,
-        48,
+        s(16),
+        s(24),
+        s(300),
+        s(48),
         hwnd,
         1,
         font,
@@ -722,30 +741,31 @@ unsafe extern "system" fn key_capture_wndproc(
 
 impl UiHandles {
     unsafe fn layout(&self) {
+        let s = |px: i32| scale_px(self.dpi, px);
         let mut rc: RECT = core::mem::zeroed();
         GetClientRect(self.hwnd, &mut rc);
-        let w = (rc.right - rc.left).max(760);
-        let h = (rc.bottom - rc.top).max(520);
-        let pad = 10;
+        let w = (rc.right - rc.left).max(s(760));
+        let h = (rc.bottom - rc.top).max(s(520));
+        let pad = s(10);
 
         // Top Row 1: WA Folder + Browse
-        MoveWindow(self.h_edit_dir, pad, pad, w - 110, 24, 0);
-        MoveWindow(self.h_btn_browse, w - 94, pad, 84, 24, 0);
+        MoveWindow(self.h_edit_dir, pad, pad, w - s(110), s(24), 0);
+        MoveWindow(self.h_btn_browse, w - s(94), pad, s(84), s(24), 0);
 
         // Top Row 2: Profile combo + Duplicate + Simple View + Play / Analyze / Deep Scan
-        let y2 = pad + 32;
-        MoveWindow(self.h_combo_prof, pad, y2, 175, 200, 0);
-        MoveWindow(self.h_btn_new_prof, pad + 181, y2, 86, 24, 0);
-        MoveWindow(self.h_btn_simple, pad + 273, y2, 92, 24, 0);
+        let y2 = pad + s(32);
+        MoveWindow(self.h_combo_prof, pad, y2, s(175), s(200), 0);
+        MoveWindow(self.h_btn_new_prof, pad + s(181), y2, s(86), s(24), 0);
+        MoveWindow(self.h_btn_simple, pad + s(273), y2, s(92), s(24), 0);
 
-        MoveWindow(self.h_btn_deep, w - 122, y2, 112, 26, 0);
-        MoveWindow(self.h_btn_analyze, w - 252, y2, 124, 26, 0);
-        MoveWindow(self.h_btn_play, w - 362, y2, 104, 26, 0);
+        MoveWindow(self.h_btn_deep, w - s(122), y2, s(112), s(26), 0);
+        MoveWindow(self.h_btn_analyze, w - s(252), y2, s(124), s(26), 0);
+        MoveWindow(self.h_btn_play, w - s(362), y2, s(104), s(26), 0);
 
         // Main Tab Control — pinned to HWND_BOTTOM so sibling page controls ALWAYS paint above it!
-        let status_h = 22;
-        let tab_y = y2 + 34;
-        let tab_h = h - tab_y - status_h - 6;
+        let status_h = s(22);
+        let tab_y = y2 + s(34);
+        let tab_h = h - tab_y - status_h - s(6);
         MoveWindow(self.h_tab, pad, tab_y, w - pad * 2, tab_h, 0);
         SetWindowPos(
             self.h_tab,
@@ -757,74 +777,74 @@ impl UiHandles {
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
         );
 
-        let ix = pad + 10;
-        let iy = tab_y + 30;
-        let iw = w - (pad + 10) * 2;
-        let ih = tab_h - 40;
+        let ix = pad + s(10);
+        let iy = tab_y + s(30);
+        let iw = w - (pad + s(10)) * 2;
+        let ih = tab_h - s(40);
 
         // Tab 0 — Modules
-        MoveWindow(self.h_lv_mods, ix, iy, iw, ih - 34, 0);
-        let by0 = iy + ih - 28;
-        MoveWindow(self.h_btn_en_all, ix, by0, 96, 26, 0);
-        MoveWindow(self.h_btn_dis_conf, ix + 102, by0, 134, 26, 0);
-        MoveWindow(self.h_btn_cfg_sel, ix + 242, by0, 120, 26, 0);
-        MoveWindow(self.h_btn_move_up, ix + 372, by0, 74, 26, 0);
-        MoveWindow(self.h_btn_move_down, ix + 452, by0, 86, 26, 0);
-        MoveWindow(self.h_btn_reset_order, ix + 544, by0, 90, 26, 0);
-        MoveWindow(self.h_btn_refresh, ix + iw - 90, by0, 90, 26, 0);
+        MoveWindow(self.h_lv_mods, ix, iy, iw, ih - s(34), 0);
+        let by0 = iy + ih - s(28);
+        MoveWindow(self.h_btn_en_all, ix, by0, s(96), s(26), 0);
+        MoveWindow(self.h_btn_dis_conf, ix + s(102), by0, s(134), s(26), 0);
+        MoveWindow(self.h_btn_cfg_sel, ix + s(242), by0, s(120), s(26), 0);
+        MoveWindow(self.h_btn_move_up, ix + s(372), by0, s(74), s(26), 0);
+        MoveWindow(self.h_btn_move_down, ix + s(452), by0, s(86), s(26), 0);
+        MoveWindow(self.h_btn_reset_order, ix + s(544), by0, s(90), s(26), 0);
+        MoveWindow(self.h_btn_refresh, ix + iw - s(90), by0, s(90), s(26), 0);
 
         // Tab 1 — Conflicts & Hooks
-        let top_h = (ih - 38) / 2;
+        let top_h = (ih - s(38)) / 2;
         MoveWindow(self.h_lv_findings, ix, iy, iw, top_h, 0);
-        let mid_y = iy + top_h + 6;
-        MoveWindow(self.h_btn_autofix, ix, mid_y, 138, 26, 0);
-        MoveWindow(self.h_btn_replay_test, ix + 144, mid_y, 148, 26, 0);
-        MoveWindow(self.h_btn_copy_md, ix + 298, mid_y, 152, 26, 0);
-        MoveWindow(self.h_btn_export_json, ix + 456, mid_y, 125, 26, 0);
-        MoveWindow(self.h_lv_hooks, ix, mid_y + 32, iw, ih - top_h - 38, 0);
+        let mid_y = iy + top_h + s(6);
+        MoveWindow(self.h_btn_autofix, ix, mid_y, s(138), s(26), 0);
+        MoveWindow(self.h_btn_replay_test, ix + s(144), mid_y, s(148), s(26), 0);
+        MoveWindow(self.h_btn_copy_md, ix + s(298), mid_y, s(152), s(26), 0);
+        MoveWindow(self.h_btn_export_json, ix + s(456), mid_y, s(125), s(26), 0);
+        MoveWindow(self.h_lv_hooks, ix, mid_y + s(32), iw, ih - top_h - s(38), 0);
 
         // Tab 2 — Settings (.ini & RemapKeys)
-        MoveWindow(self.h_combo_cfg_mod, ix, iy, 200, 200, 0);
-        MoveWindow(self.h_combo_cfg_file, ix + 208, iy, (iw - 498).max(120), 200, 0);
-        MoveWindow(self.h_btn_toggle_raw, ix + iw - 282, iy, 90, 24, 0);
-        MoveWindow(self.h_btn_notepad, ix + iw - 186, iy, 96, 24, 0);
-        MoveWindow(self.h_btn_save_ini, ix + iw - 84, iy, 84, 24, 0);
+        MoveWindow(self.h_combo_cfg_mod, ix, iy, s(200), s(200), 0);
+        MoveWindow(self.h_combo_cfg_file, ix + s(208), iy, (iw - s(498)).max(s(120)), s(200), 0);
+        MoveWindow(self.h_btn_toggle_raw, ix + iw - s(282), iy, s(90), s(24), 0);
+        MoveWindow(self.h_btn_notepad, ix + iw - s(186), iy, s(96), s(24), 0);
+        MoveWindow(self.h_btn_save_ini, ix + iw - s(84), iy, s(84), s(24), 0);
 
-        MoveWindow(self.h_lbl_hint, ix, iy + 30, iw, 20, 0);
-        let ed_y = iy + 54;
-        let ed_h = (ih - 90).max(80);
+        MoveWindow(self.h_lbl_hint, ix, iy + s(30), iw, s(20), 0);
+        let ed_y = iy + s(54);
+        let ed_h = (ih - s(90)).max(s(80));
         MoveWindow(self.h_lv_ini, ix, ed_y, iw, ed_h, 0);
-        let edit_bar_y = ed_y + ed_h + 6;
-        let field_w = ((iw - 250) / 3).max(80);
-        MoveWindow(self.h_edit_sec, ix, edit_bar_y, field_w, 24, 0);
-        MoveWindow(self.h_edit_key, ix + field_w + 6, edit_bar_y, field_w, 24, 0);
-        MoveWindow(self.h_edit_val, ix + (field_w + 6) * 2, edit_bar_y, field_w, 24, 0);
-        MoveWindow(self.h_btn_toggle_bool, ix + iw - 230, edit_bar_y, 76, 24, 0);
-        MoveWindow(self.h_btn_ini_apply, ix + iw - 148, edit_bar_y, 70, 24, 0);
-        MoveWindow(self.h_btn_ini_del, ix + iw - 72, edit_bar_y, 72, 24, 0);
+        let edit_bar_y = ed_y + ed_h + s(6);
+        let field_w = ((iw - s(250)) / 3).max(s(80));
+        MoveWindow(self.h_edit_sec, ix, edit_bar_y, field_w, s(24), 0);
+        MoveWindow(self.h_edit_key, ix + field_w + s(6), edit_bar_y, field_w, s(24), 0);
+        MoveWindow(self.h_edit_val, ix + (field_w + s(6)) * 2, edit_bar_y, field_w, s(24), 0);
+        MoveWindow(self.h_btn_toggle_bool, ix + iw - s(230), edit_bar_y, s(76), s(24), 0);
+        MoveWindow(self.h_btn_ini_apply, ix + iw - s(148), edit_bar_y, s(70), s(24), 0);
+        MoveWindow(self.h_btn_ini_del, ix + iw - s(72), edit_bar_y, s(72), s(24), 0);
 
         MoveWindow(self.h_lv_remap, ix, ed_y, iw, ed_h, 0);
-        let cap_w = ((iw - 230) / 2).max(160);
-        MoveWindow(self.h_btn_cap_src, ix, edit_bar_y, cap_w, 26, 0);
-        MoveWindow(self.h_btn_cap_dst, ix + cap_w + 8, edit_bar_y, cap_w, 26, 0);
-        MoveWindow(self.h_btn_remap_add, ix + iw - 210, edit_bar_y, 110, 26, 0);
-        MoveWindow(self.h_btn_remap_del, ix + iw - 94, edit_bar_y, 94, 26, 0);
+        let cap_w = ((iw - s(230)) / 2).max(s(160));
+        MoveWindow(self.h_btn_cap_src, ix, edit_bar_y, cap_w, s(26), 0);
+        MoveWindow(self.h_btn_cap_dst, ix + cap_w + s(8), edit_bar_y, cap_w, s(26), 0);
+        MoveWindow(self.h_btn_remap_add, ix + iw - s(210), edit_bar_y, s(110), s(26), 0);
+        MoveWindow(self.h_btn_remap_del, ix + iw - s(94), edit_bar_y, s(94), s(26), 0);
 
         // Tab 3 — WA Setup & Options
-        MoveWindow(self.h_lbl_wk_status, ix, iy + 6, iw - 190, 24, 0);
-        MoveWindow(self.h_btn_fix_wk, ix + iw - 180, iy + 2, 180, 26, 0);
-        MoveWindow(self.h_lbl_backend_hdr, ix, iy + 40, iw, 20, 0);
-        MoveWindow(self.h_sep_backend, ix, iy + 60, iw, 2, 0);
-        MoveWindow(self.h_radio_staging, ix + 10, iy + 68, iw - 20, 22, 0);
-        MoveWindow(self.h_radio_filter, ix + 10, iy + 94, iw - 20, 22, 0);
-        MoveWindow(self.h_chk_auto_wk, ix, iy + 130, iw, 22, 0);
-        MoveWindow(self.h_chk_stale_wb, ix, iy + 156, iw, 22, 0);
-        MoveWindow(self.h_chk_watchdog, ix, iy + 182, iw, 22, 0);
-        MoveWindow(self.h_chk_replay_ff, ix, iy + 208, iw, 22, 0);
-        MoveWindow(self.h_lbl_args, ix, iy + 242, 170, 22, 0);
-        MoveWindow(self.h_edit_args, ix + 174, iy + 240, iw - 174, 24, 0);
-        MoveWindow(self.h_btn_clear_cache, ix, iy + 278, 160, 28, 0);
-        MoveWindow(self.h_btn_save_opts, ix + 170, iy + 278, 130, 28, 0);
+        MoveWindow(self.h_lbl_wk_status, ix, iy + s(6), iw - s(190), s(24), 0);
+        MoveWindow(self.h_btn_fix_wk, ix + iw - s(180), iy + s(2), s(180), s(26), 0);
+        MoveWindow(self.h_lbl_backend_hdr, ix, iy + s(40), iw, s(20), 0);
+        MoveWindow(self.h_sep_backend, ix, iy + s(60), iw, s(2).max(1), 0);
+        MoveWindow(self.h_radio_staging, ix + s(10), iy + s(68), iw - s(20), s(22), 0);
+        MoveWindow(self.h_radio_filter, ix + s(10), iy + s(94), iw - s(20), s(22), 0);
+        MoveWindow(self.h_chk_auto_wk, ix, iy + s(130), iw, s(22), 0);
+        MoveWindow(self.h_chk_stale_wb, ix, iy + s(156), iw, s(22), 0);
+        MoveWindow(self.h_chk_watchdog, ix, iy + s(182), iw, s(22), 0);
+        MoveWindow(self.h_chk_replay_ff, ix, iy + s(208), iw, s(22), 0);
+        MoveWindow(self.h_lbl_args, ix, iy + s(242), s(170), s(22), 0);
+        MoveWindow(self.h_edit_args, ix + s(174), iy + s(240), iw - s(174), s(24), 0);
+        MoveWindow(self.h_btn_clear_cache, ix, iy + s(278), s(160), s(28), 0);
+        MoveWindow(self.h_btn_save_opts, ix + s(170), iy + s(278), s(130), s(28), 0);
 
         // Status bar
         SendMessageW(self.h_status, WM_SIZE, 0, 0);
@@ -1963,6 +1983,8 @@ unsafe extern "system" fn main_wndproc(
 ) -> LRESULT {
     match msg {
         WM_CREATE => {
+            let dpi = query_system_dpi(hwnd);
+            let s = |px: i32| scale_px(dpi, px);
             let font = create_ui_font();
             let wa_dir = INITIAL_WA_DIR
                 .lock()
@@ -2133,13 +2155,13 @@ unsafe extern "system" fn main_wndproc(
 
             // Tab 0 — Modules
             let h_lv_mods = create_listview(hwnd, ID_LV_MODULES, true, font);
-            lv_add_col(h_lv_mods, 0, "Module", 180);
-            lv_add_col(h_lv_mods, 1, "#", 34);
-            lv_add_col(h_lv_mods, 2, "Status", 95);
-            lv_add_col(h_lv_mods, 3, "Hooks", 56);
-            lv_add_col(h_lv_mods, 4, "Config (.ini)", 140);
-            lv_add_col(h_lv_mods, 5, "Size", 64);
-            lv_add_col(h_lv_mods, 6, "Info", 270);
+            lv_add_col(h_lv_mods, 0, "Module", s(180));
+            lv_add_col(h_lv_mods, 1, "#", s(34));
+            lv_add_col(h_lv_mods, 2, "Status", s(95));
+            lv_add_col(h_lv_mods, 3, "Hooks", s(56));
+            lv_add_col(h_lv_mods, 4, "Config (.ini)", s(140));
+            lv_add_col(h_lv_mods, 5, "Size", s(64));
+            lv_add_col(h_lv_mods, 6, "Info", s(270));
 
             let h_btn_en_all = create_ctrl(
                 "BUTTON",
@@ -2238,11 +2260,11 @@ unsafe extern "system" fn main_wndproc(
 
             // Tab 1 — Conflicts & Hooks
             let h_lv_findings = create_listview(hwnd, ID_LV_FINDINGS, false, font);
-            lv_add_col(h_lv_findings, 0, "Severity", 85);
-            lv_add_col(h_lv_findings, 1, "Category", 160);
-            lv_add_col(h_lv_findings, 2, "Modules", 180);
-            lv_add_col(h_lv_findings, 3, "Summary", 230);
-            lv_add_col(h_lv_findings, 4, "Details", 320);
+            lv_add_col(h_lv_findings, 0, "Severity", s(85));
+            lv_add_col(h_lv_findings, 1, "Category", s(160));
+            lv_add_col(h_lv_findings, 2, "Modules", s(180));
+            lv_add_col(h_lv_findings, 3, "Summary", s(230));
+            lv_add_col(h_lv_findings, 4, "Details", s(320));
 
             let h_btn_autofix = create_ctrl(
                 "BUTTON",
@@ -2298,12 +2320,12 @@ unsafe extern "system" fn main_wndproc(
             );
 
             let h_lv_hooks = create_listview(hwnd, ID_LV_HOOKS, false, font);
-            lv_add_col(h_lv_hooks, 0, "Module", 150);
-            lv_add_col(h_lv_hooks, 1, "Target + RVA", 155);
-            lv_add_col(h_lv_hooks, 2, "Len", 45);
-            lv_add_col(h_lv_hooks, 3, "Kind", 120);
-            lv_add_col(h_lv_hooks, 4, "Original -> Patched", 220);
-            lv_add_col(h_lv_hooks, 5, "Notes", 180);
+            lv_add_col(h_lv_hooks, 0, "Module", s(150));
+            lv_add_col(h_lv_hooks, 1, "Target + RVA", s(155));
+            lv_add_col(h_lv_hooks, 2, "Len", s(45));
+            lv_add_col(h_lv_hooks, 3, "Kind", s(120));
+            lv_add_col(h_lv_hooks, 4, "Original -> Patched", s(220));
+            lv_add_col(h_lv_hooks, 5, "Notes", s(180));
 
             // Tab 2 — Module Settings (.ini & RemapKeys)
             let h_combo_cfg_mod = create_ctrl(
@@ -2386,10 +2408,10 @@ unsafe extern "system" fn main_wndproc(
             );
 
             let h_lv_ini = create_listview(hwnd, ID_LV_INI, false, font);
-            lv_add_col(h_lv_ini, 0, "Section", 130);
-            lv_add_col(h_lv_ini, 1, "Key", 180);
-            lv_add_col(h_lv_ini, 2, "Value", 160);
-            lv_add_col(h_lv_ini, 3, "Description", 340);
+            lv_add_col(h_lv_ini, 0, "Section", s(130));
+            lv_add_col(h_lv_ini, 1, "Key", s(180));
+            lv_add_col(h_lv_ini, 2, "Value", s(160));
+            lv_add_col(h_lv_ini, 3, "Description", s(340));
 
             let h_edit_sec = create_ctrl(
                 "EDIT",
@@ -2472,9 +2494,9 @@ unsafe extern "system" fn main_wndproc(
 
             // RemapKeys rich controls
             let h_lv_remap = create_listview(hwnd, ID_LV_REMAP, false, font);
-            lv_add_col(h_lv_remap, 0, "Section", 120);
-            lv_add_col(h_lv_remap, 1, "Physical Key Pressed (Source)", 320);
-            lv_add_col(h_lv_remap, 2, "Remapped Key Sent to WA (Target)", 320);
+            lv_add_col(h_lv_remap, 0, "Section", s(120));
+            lv_add_col(h_lv_remap, 1, "Physical Key Pressed (Source)", s(320));
+            lv_add_col(h_lv_remap, 2, "Remapped Key Sent to WA (Target)", s(320));
             let h_btn_cap_src = create_ctrl(
                 "BUTTON",
                 "Source: A (Click to Capture)",
@@ -2714,6 +2736,7 @@ unsafe extern "system" fn main_wndproc(
 
             let ui = UiHandles {
                 hwnd,
+                dpi,
                 font,
                 h_edit_dir,
                 h_btn_browse,
@@ -3447,16 +3470,17 @@ pub fn run_gui(initial_dir: Option<PathBuf>) -> AdvGuiExit {
         };
         RegisterClassW(&wc);
 
+        let dpi = query_system_dpi(ptr::null_mut());
         let title = to_wide("WormKit Extreme — Module Manager & Hook Conflict Analyzer");
         let hwnd = CreateWindowExW(
             0,
             cls.as_ptr(),
             title.as_ptr(),
             WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_CLIPCHILDREN | WS_BORDER,
-            120,
-            80,
-            960,
-            640,
+            scale_px(dpi, 120),
+            scale_px(dpi, 80),
+            scale_px(dpi, 960),
+            scale_px(dpi, 640),
             ptr::null_mut(),
             ptr::null_mut(),
             hinst,

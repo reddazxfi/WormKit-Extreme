@@ -37,9 +37,9 @@ use wk_common::schemas::find_schema;
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    CreateFontIndirectW, CreateSolidBrush, DeleteObject, GetStockObject, RedrawWindow, SetBkColor,
-    SetTextColor, COLOR_BTNFACE, DEFAULT_GUI_FONT, HBRUSH, HDC, HFONT, LOGFONTW, RDW_ALLCHILDREN,
-    RDW_ERASE, RDW_INVALIDATE, RDW_UPDATENOW,
+    CreateFontIndirectW, CreateSolidBrush, DeleteObject, GetDC, GetDeviceCaps, GetStockObject,
+    RedrawWindow, ReleaseDC, SetBkColor, SetTextColor, COLOR_BTNFACE, DEFAULT_GUI_FONT, HBRUSH,
+    HDC, HFONT, LOGFONTW, LOGPIXELSY, RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, RDW_UPDATENOW,
 };
 use windows_sys::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_APARTMENTTHREADED};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -116,6 +116,7 @@ enum BannerTone {
 #[derive(Clone, Copy)]
 struct SimpleUi {
     hwnd: HWND,
+    dpi: u32,
     font: HFONT,
     font_banner: HFONT,
     br_neutral: HBRUSH,
@@ -298,6 +299,21 @@ unsafe fn create_ctrl(
         SendMessageW(hwnd, WM_SETFONT, font as WPARAM, 1);
     }
     hwnd
+}
+
+unsafe fn query_system_dpi(hwnd: HWND) -> u32 {
+    let hdc = GetDC(hwnd);
+    if hdc.is_null() {
+        return 96;
+    }
+    let dpi = GetDeviceCaps(hdc, LOGPIXELSY as i32);
+    ReleaseDC(hwnd, hdc);
+    if dpi > 0 { dpi as u32 } else { 96 }
+}
+
+#[inline]
+fn scale_px(dpi: u32, px: i32) -> i32 {
+    ((px as i64 * dpi as i64 + 48) / 96) as i32
 }
 
 unsafe fn lv_add_col(lv: HWND, idx: i32, title: &str, width: i32) {
@@ -519,47 +535,48 @@ unsafe fn pick_replay_file(
 
 impl SimpleUi {
     unsafe fn layout(&self) {
+        let s = |px: i32| scale_px(self.dpi, px);
         let mut rc: RECT = core::mem::zeroed();
         GetClientRect(self.hwnd, &mut rc);
-        let w = (rc.right - rc.left).max(520);
-        let h = (rc.bottom - rc.top).max(400);
-        let pad = 12;
+        let w = (rc.right - rc.left).max(s(520));
+        let h = (rc.bottom - rc.top).max(s(400));
+        let pad = s(12);
 
         // Top row: Profile label + combo + WA Folder button (+ Advanced View button if enabled)
-        MoveWindow(self.h_lbl_prof, pad, pad + 3, 52, 20, 0);
-        MoveWindow(self.h_combo_prof, pad + 56, pad, 170, 200, 0);
+        MoveWindow(self.h_lbl_prof, pad, pad + s(3), s(52), s(20), 0);
+        MoveWindow(self.h_combo_prof, pad + s(56), pad, s(170), s(200), 0);
         if self.allow_switch_advanced {
-            MoveWindow(self.h_btn_advanced, w - 126, pad, 114, 24, 0);
-            MoveWindow(self.h_btn_browse, w - 236, pad, 102, 24, 0);
+            MoveWindow(self.h_btn_advanced, w - s(126), pad, s(114), s(24), 0);
+            MoveWindow(self.h_btn_browse, w - s(236), pad, s(102), s(24), 0);
         } else {
-            MoveWindow(self.h_btn_browse, w - 114, pad, 102, 24, 0);
+            MoveWindow(self.h_btn_browse, w - s(114), pad, s(102), s(24), 0);
         }
 
         // Plain-English Verdict Banner
-        let by = pad + 34;
-        MoveWindow(self.h_lbl_banner, pad, by, w - pad * 2, 46, 0);
+        let by = pad + s(34);
+        MoveWindow(self.h_lbl_banner, pad, by, w - pad * 2, s(46), 0);
 
         // Simple Modules Checklist
-        let status_h = 22;
-        let order_h = 24;
-        let btn_h = 34;
-        let ly = by + 56;
-        let lh = (h - ly - order_h - btn_h - status_h - 32).max(110);
+        let status_h = s(22);
+        let order_h = s(24);
+        let btn_h = s(34);
+        let ly = by + s(56);
+        let lh = (h - ly - order_h - btn_h - status_h - s(32)).max(s(110));
         MoveWindow(self.h_lv_mods, pad, ly, w - pad * 2, lh, 0);
 
         // Load Order row
-        let oy = ly + lh + 7;
-        MoveWindow(self.h_lbl_order, pad, oy + 4, 72, 18, 0);
-        MoveWindow(self.h_btn_up, pad + 76, oy, 82, order_h, 0);
-        MoveWindow(self.h_btn_down, pad + 164, oy, 92, order_h, 0);
-        MoveWindow(self.h_btn_reset_order, pad + 262, oy, 96, order_h, 0);
+        let oy = ly + lh + s(7);
+        MoveWindow(self.h_lbl_order, pad, oy + s(4), s(72), s(18), 0);
+        MoveWindow(self.h_btn_up, pad + s(76), oy, s(82), order_h, 0);
+        MoveWindow(self.h_btn_down, pad + s(164), oy, s(92), order_h, 0);
+        MoveWindow(self.h_btn_reset_order, pad + s(262), oy, s(96), order_h, 0);
 
         // Bottom action buttons
-        let ay = oy + order_h + 9;
-        MoveWindow(self.h_btn_check, pad, ay, 128, btn_h, 0);
-        MoveWindow(self.h_btn_replay, pad + 136, ay, 136, btn_h, 0);
-        MoveWindow(self.h_btn_config, pad + 280, ay, 92, btn_h, 0);
-        MoveWindow(self.h_btn_play, w - pad - 116, ay, 116, btn_h, 0);
+        let ay = oy + order_h + s(9);
+        MoveWindow(self.h_btn_check, pad, ay, s(128), btn_h, 0);
+        MoveWindow(self.h_btn_replay, pad + s(136), ay, s(136), btn_h, 0);
+        MoveWindow(self.h_btn_config, pad + s(280), ay, s(92), btn_h, 0);
+        MoveWindow(self.h_btn_play, w - pad - s(116), ay, s(116), btn_h, 0);
 
         SendMessageW(self.h_status, WM_SIZE, 0, 0);
         RedrawWindow(
@@ -1528,16 +1545,17 @@ unsafe fn open_module_config_modal(
     };
     RegisterClassW(&wc);
 
+    let s = |px: i32| scale_px(ui.dpi, px);
     let title = to_wide(&format!("Configure {}", dll_name));
     let dlg = CreateWindowExW(
         0,
         cls.as_ptr(),
         title.as_ptr(),
         WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN,
-        210,
-        160,
-        650,
-        470,
+        s(210),
+        s(160),
+        s(650),
+        s(470),
         ui.hwnd,
         ptr::null_mut(),
         hinst,
@@ -1598,10 +1616,10 @@ unsafe fn open_module_config_modal(
     let ex = LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES;
     SendMessageW(h_lv_ini, LVM_SETEXTENDEDLISTVIEWSTYLE, ex as WPARAM, ex as LPARAM);
     SendMessageW(h_lv_ini, WM_SETFONT, font as WPARAM, 1);
-    lv_add_col(h_lv_ini, 0, "Section", 110);
-    lv_add_col(h_lv_ini, 1, "Setting", 145);
-    lv_add_col(h_lv_ini, 2, "Value", 125);
-    lv_add_col(h_lv_ini, 3, "Description", 215);
+    lv_add_col(h_lv_ini, 0, "Section", s(110));
+    lv_add_col(h_lv_ini, 1, "Setting", s(145));
+    lv_add_col(h_lv_ini, 2, "Value", s(125));
+    lv_add_col(h_lv_ini, 3, "Description", s(215));
 
     let h_lbl_sec = create_ctrl("STATIC", "Section:", WS_CHILD | WS_VISIBLE, 0, dlg, 891, font);
     let h_edit_sec = create_ctrl(
@@ -1664,32 +1682,32 @@ unsafe fn open_module_config_modal(
 
     let mut rc: RECT = core::mem::zeroed();
     GetClientRect(dlg, &mut rc);
-    let w = (rc.right - rc.left).max(600);
-    let h = (rc.bottom - rc.top).max(400);
-    let pad = 12;
+    let w = (rc.right - rc.left).max(s(600));
+    let h = (rc.bottom - rc.top).max(s(400));
+    let pad = s(12);
 
-    MoveWindow(h_lbl_file, pad, pad + 3, 66, 20, 1);
-    MoveWindow(h_combo_file, pad + 70, pad, w - pad * 2 - 202, 220, 1);
-    MoveWindow(h_btn_notepad, w - pad - 124, pad, 124, 24, 1);
-    MoveWindow(h_lbl_hint, pad, pad + 30, w - pad * 2, 18, 1);
+    MoveWindow(h_lbl_file, pad, pad + s(3), s(66), s(20), 1);
+    MoveWindow(h_combo_file, pad + s(70), pad, w - pad * 2 - s(202), s(220), 1);
+    MoveWindow(h_btn_notepad, w - pad - s(124), pad, s(124), s(24), 1);
+    MoveWindow(h_lbl_hint, pad, pad + s(30), w - pad * 2, s(18), 1);
 
-    let lv_y = pad + 54;
-    let lv_h = (h - lv_y - 94).max(140);
+    let lv_y = pad + s(54);
+    let lv_h = (h - lv_y - s(94)).max(s(140));
     MoveWindow(h_lv_ini, pad, lv_y, w - pad * 2, lv_h, 1);
 
-    let ey = lv_y + lv_h + 10;
-    MoveWindow(h_lbl_sec, pad, ey + 3, 48, 20, 1);
-    MoveWindow(h_edit_sec, pad + 50, ey, 110, 23, 1);
-    MoveWindow(h_lbl_key, pad + 168, ey + 3, 46, 20, 1);
-    MoveWindow(h_edit_key, pad + 216, ey, 125, 23, 1);
-    MoveWindow(h_lbl_val, pad + 349, ey + 3, 38, 20, 1);
-    MoveWindow(h_edit_val, pad + 390, ey, w - pad * 2 - 472, 23, 1);
-    MoveWindow(h_btn_apply, w - pad - 74, ey, 74, 23, 1);
+    let ey = lv_y + lv_h + s(10);
+    MoveWindow(h_lbl_sec, pad, ey + s(3), s(48), s(20), 1);
+    MoveWindow(h_edit_sec, pad + s(50), ey, s(110), s(23), 1);
+    MoveWindow(h_lbl_key, pad + s(168), ey + s(3), s(46), s(20), 1);
+    MoveWindow(h_edit_key, pad + s(216), ey, s(125), s(23), 1);
+    MoveWindow(h_lbl_val, pad + s(349), ey + s(3), s(38), s(20), 1);
+    MoveWindow(h_edit_val, pad + s(390), ey, w - pad * 2 - s(472), s(23), 1);
+    MoveWindow(h_btn_apply, w - pad - s(74), ey, s(74), s(23), 1);
 
-    let by = ey + 34;
-    MoveWindow(h_lbl_status, pad, by + 5, w - pad * 2 - 196, 20, 1);
-    MoveWindow(h_btn_save, w - pad - 186, by, 90, 28, 1);
-    MoveWindow(h_btn_close, w - pad - 88, by, 88, 28, 1);
+    let by = ey + s(34);
+    MoveWindow(h_lbl_status, pad, by + s(5), w - pad * 2 - s(196), s(20), 1);
+    MoveWindow(h_btn_save, w - pad - s(186), by, s(90), s(28), 1);
+    MoveWindow(h_btn_close, w - pad - s(88), by, s(88), s(28), 1);
 
     let mut state = SimpleCfgDlg {
         owner: ui.hwnd,
@@ -1893,9 +1911,11 @@ unsafe extern "system" fn simple_wndproc(
             let ex = LVS_EX_CHECKBOXES | LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES;
             SendMessageW(h_lv_mods, LVM_SETEXTENDEDLISTVIEWSTYLE, ex as WPARAM, ex as LPARAM);
             SendMessageW(h_lv_mods, WM_SETFONT, font as WPARAM, 1);
-            lv_add_col(h_lv_mods, 0, "WormKit Module", 200);
-            lv_add_col(h_lv_mods, 1, "#", 34);
-            lv_add_col(h_lv_mods, 2, "Compatibility Status", 316);
+            let dpi = query_system_dpi(hwnd);
+            let s = |px: i32| scale_px(dpi, px);
+            lv_add_col(h_lv_mods, 0, "WormKit Module", s(200));
+            lv_add_col(h_lv_mods, 1, "#", s(34));
+            lv_add_col(h_lv_mods, 2, "Compatibility Status", s(316));
 
             let h_lbl_order = create_ctrl(
                 "STATIC",
@@ -1993,6 +2013,7 @@ unsafe extern "system" fn simple_wndproc(
 
             let ui = SimpleUi {
                 hwnd,
+                dpi,
                 font,
                 font_banner,
                 br_neutral,
@@ -2316,16 +2337,17 @@ pub fn run_simple_gui(initial_dir: Option<PathBuf>, allow_switch_advanced: bool)
         };
         RegisterClassW(&wc);
 
+        let dpi = query_system_dpi(ptr::null_mut());
         let title = to_wide("WormKit Conflict Checker");
         let hwnd = CreateWindowExW(
             0,
             cls.as_ptr(),
             title.as_ptr(),
             WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_CLIPCHILDREN | WS_BORDER,
-            180,
-            140,
-            600,
-            600,
+            scale_px(dpi, 180),
+            scale_px(dpi, 140),
+            scale_px(dpi, 600),
+            scale_px(dpi, 600),
             ptr::null_mut(),
             ptr::null_mut(),
             hinst,

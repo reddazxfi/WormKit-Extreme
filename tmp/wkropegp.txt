@@ -1,0 +1,157 @@
+{{ParentArticle|[[WormKit]]}}
+{{Software_infobox
+| name = RopeGP / wkRopeGP
+| developer = LilScrappy94 / KittyTools
+| version = 0.0.10 / 11 September 2026
+| games = [[Worms Armageddon|W:A]]
+| waver = 3.8.1
+| language = C++
+| license = Source available (no licence specified)
+| download = [https://ropegp.com/module Official download and installation guide]
+}}
+
+'''RopeGP''' ('''Worms Armageddon Rope Race Grand Prix''') is a community-run website and ghost racing system for [[Worms Armageddon]]. Its [[WormKit]] module, '''wkRopeGP''', displays verified rope-race performances as translucent worms directly inside the game, in a manner similar to ghosts in racing games.
+
+The module is playback-only: it does not control the player's worm or modify the player's input. It recognises a supported map and race discipline, downloads the appropriate ghost data from RopeGP, and renders the recorded worm and rope movement using W:A's own renderer. RopeGP also provides map leaderboards, downloadable maps and schemes, player profiles, statistics, a Hall of Fame, and replay submission and moderation for BigRR.
+
+== Official teaser ==
+
+[[File:RopeGP.jpg|center|640px|link=https://www.youtube.com/watch?v=43Rgv7oNW3Q|Watch the official RopeGP teaser]]
+
+The [https://www.youtube.com/watch?v=43Rgv7oNW3Q official RopeGP teaser] demonstrates world-record and personal-record ghosts racing directly inside Worms Armageddon.
+
+== Ghosts ==
+
+wkRopeGP can display two ghosts at the same time:
+
+* The '''gold ghost''' represents the verified world record for the current map and discipline. It normally wears a crown; Bungee Race ghosts omit the crown because the different worm animation makes its placement unsuitable.
+* The '''blue ghost''' normally represents the personal best associated with <code>PlayerName</code> in <code>wkRopeGP.ini</code>. It can also be changed during a game to another published leaderboard entry.
+
+Both ghosts begin from the live player's first movement. Hiding and showing a ghost does not restart its playback. Ghost data is downloaded in compressed form, verified and cached locally. Once a map has been downloaded successfully, its last known-good data can be used without an Internet connection.
+
+== Supported disciplines ==
+
+{| class="wikitable"
+! Discipline
+! Result source
+! Ranking
+! Ghost playback
+|-
+| '''[[TTRR]]'''
+| [[The Ultimate Site|TUS]]
+| Elapsed time
+| One continuous run. Each new worm turn is a fresh attempt.
+|-
+| '''Big RR|BigRR'''
+| RopeGP
+| Elapsed time across timed turns
+| Turn-based segments. A segment advances only after every team in the current turn rotation has played.
+|-
+| '''Trick Race'''
+| [[The Ultimate Site|TUS]]
+| Elapsed time under the source challenge's rules
+| Replay turns are joined into one continuous ghost run. Changing the live player or team restarts the ghost.
+|-
+| '''Bungee Race'''
+| [[The Ultimate Site|TUS]]
+| Number of turns
+| The matching recorded segment is shown on each turn.
+|}
+
+TTRR, Trick Race and Bungee Race results are submitted and moderated on TUS, then imported automatically by RopeGP. Their original TUS challenge rules remain authoritative. BigRR records are submitted and moderated exclusively on RopeGP.
+
+RopeGP provides a common <code>TrickRace (ldet)</code> scheme for racing Trick Race ghosts. BigRR uses the official RopeGP scheme with 40-second turns and Batty Rope enabled. Maps and schemes can be downloaded from the corresponding leaderboard pages or from the ghost-ready map pack on the module page.
+
+== Installation ==
+
+=== Requirements ===
+
+* Worms Armageddon 3.8.1 for Windows (32-bit/x86)
+* WormKit module loading enabled in W:A's advanced settings
+* An Internet connection for ghosts which are not already cached
+
+=== Procedure ===
+
+# Close Worms Armageddon.
+# Download the latest player package from the [https://ropegp.com/module wkRopeGP page].
+# Extract <code>wkRopeGP.dll</code> and <code>wkRopeGP.ini</code> into the Worms Armageddon directory, beside <code>WA.exe</code>.
+# Open <code>wkRopeGP.ini</code> in a text editor and set <code>PlayerName</code> to the RopeGP or public TUS nickname whose personal record should appear as the blue ghost.
+# Start Worms Armageddon normally and load a supported map with its appropriate scheme.
+
+The minimal configuration is:
+
+<pre>[General]
+Enabled=1
+PlayerName=YourNickname</pre>
+
+Leaving <code>PlayerName</code> empty makes the module try to use the active WormNET nickname. Setting it explicitly is recommended, particularly for players who regularly change their in-game nickname.
+
+== Controls and chat commands ==
+
+{| class="wikitable"
+! Input
+! Effect
+|-
+| <code>Ctrl+G</code>
+| Show or hide the gold world-record ghost.
+|-
+| <code>Ctrl+F</code>
+| Show or hide the blue personal or selected ghost.
+|-
+| <code>!ranks</code>
+| Display the records available for the current map and discipline in the game chat.
+|-
+| <code>!track X</code>
+| Replace the blue ghost with the published run at rank <code>X</code>. Rank 1 cannot be selected because it is already represented by the gold ghost.
+|-
+| <code>!track me</code>
+| Restore the personal-best ghost selected by <code>PlayerName</code>.
+|}
+
+Chat commands are visible to the other players in an online game. They do not affect the gold world-record slot.
+
+== Map and discipline recognition ==
+
+The module identifies the loaded map from its terrain rather than relying only on the map filename. It then combines that map identity with the active scheme to select the corresponding leaderboard and playback rules. This allows known equivalent copies of a map to use the same records while preventing an unrelated or modified course from receiving an incorrect ghost.
+
+Only leaderboards with a validated compatible ghost can be played through the module. The map pack is updated as additional ghosts and maps become available.
+
+== Records and moderation ==
+
+=== TUS disciplines ===
+
+TTRR, Trick Race and Bungee Race runs continue to use the normal TUS challenge submission and moderation process. RopeGP synchronises published challenge results and their source replays, normalises their presentation where necessary, and generates compatible ghosts asynchronously. Linking a TUS account to a RopeGP profile is optional and does not transfer ownership or moderation of TUS results to RopeGP.
+
+=== BigRR ===
+
+BigRR is RopeGP's native discipline. A player signs in to RopeGP, selects an existing map or proposes a new one, and uploads the original <code>.WAgame</code> replay. A moderator checks the map, identity and declared finish information before publication.
+
+The official scheme uses 40-second turns with Batty Rope. For a normal finish, the submitter provides the time remaining on the final turn clock. For a finish caused by loss of control, the final-turn time is read from the replay and no additional timing value is required. Published records and their replays can appear before ghost generation is complete.
+
+== Cache and removal ==
+
+Downloaded data is stored in the <code>wkRopeGP.cache</code> directory beside the module. Deleting this directory while W:A is closed forces the module to download fresh copies the next time compatible maps are loaded.
+
+To uninstall wkRopeGP, close the game and remove <code>wkRopeGP.dll</code> and <code>wkRopeGP.ini</code>. The cache directory may also be removed if the downloaded ghosts are no longer wanted.
+
+== Compatibility and limitations ==
+
+* The current public build targets Worms Armageddon 3.8.1 on Windows/x86. Other W:A versions are not supported by that build.
+* DirectDraw, Direct3D and OpenGL rendering paths are supported.
+* A working Internet connection is required the first time a particular ghost is requested.
+* Not every imported leaderboard necessarily has a ghost immediately; extraction and validation are performed separately after record publication.
+* RopeGP is an independent, non-commercial fan project. It is not affiliated with or endorsed by Team17.
+
+== External links ==
+
+* [https://ropegp.com RopeGP website]
+* [https://ropegp.com/records Records and map leaderboards]
+* [https://ropegp.com/module wkRopeGP download, map pack and installation guide]
+* [https://ropegp.com/rules Official rules]
+* [https://www.tus-wa.com/challenges/ TUS challenges]
+
+== See also ==
+
+* [[WormKit]]
+* [[TTRR]]
+* [[The Ultimate Site]]

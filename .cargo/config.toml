@@ -1,0 +1,8 @@
+[build]
+target = "i686-pc-windows-msvc"
+
+[target.i686-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.i686-win7-windows-msvc]
+rustflags = ["-C", "link-arg=/DEBUG:NONE", "-C", "target-feature=+crt-static"]

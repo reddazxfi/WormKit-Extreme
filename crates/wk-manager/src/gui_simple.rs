@@ -1,0 +1,2149 @@
+//! Simple ("Noob / Player") Win32 GUI for WormKit Extreme.
+//!
+//! Shares 100% of the same backend (`wk-common`, `wkProbeMonitor.dll`, `probe_runner`, `registry`)
+//! as the full Advanced/Developer GUI (`gui.rs`), presenting only:
+//! - A clear, plain-English verdict banner ("No conflicts found!" vs "Conflicts detected!"),
+//! - A clean profile picker (WormBench / Standard WA / All Enabled),
+//! - A simple module checklist showing only plain-English status ("OK", "Conflicts!", "Disabled"),
+//! - Three obvious buttons: Check for Conflicts, Fix Conflicts, and Play WA,
+//! - Plus an optional "Advanced View" button when launched from the combined `WormKitExtreme.exe`.
+
+#![allow(non_snake_case)]
+
+use crate::probe_runner::{
+    find_sample_replay, launch_wa_standard, launch_wa_with_monitor, run_full_diagnosis,
+    run_replay_probe,
+};
+use crate::registry::{detect_wa_dir, write_hkcu_load_wormkit};
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::path::{Path, PathBuf};
+use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+use wk_common::analyzer::{analyze_with_version, AnalysisResult, ConflictSeverity};
+use wk_common::cache::{compute_fingerprint, load_cached, save_cached};
+use wk_common::conflicts_db::{is_verified_wormbench_safe, load_rules};
+use wk_common::ini::{ensure_wa_ini_load_wormkit, IniDocument};
+use wk_common::pe_scan::{detect_wa_version, discover_module_configs, inspect_pe_file, PeStaticInfo};
+use wk_common::profiles::{
+    apply_staging_on_disk, discover_wk_modules, DiscoveredModule, LaunchBackend, ManagerConfig,
+    UiMode,
+};
+use wk_common::protocol::ProbeMode;
+use wk_common::schemas::find_schema;
+
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::{
+    CreateFontIndirectW, CreateSolidBrush, DeleteObject, GetStockObject, RedrawWindow, SetBkColor,
+    SetTextColor, COLOR_BTNFACE, DEFAULT_GUI_FONT, HBRUSH, HDC, HFONT, LOGFONTW, RDW_ALLCHILDREN,
+    RDW_ERASE, RDW_INVALIDATE, RDW_UPDATENOW,
+};
+use windows_sys::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_APARTMENTTHREADED};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::Controls::{
+    InitCommonControlsEx, ICC_LISTVIEW_CLASSES, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX,
+    LVCF_FMT, LVCF_SUBITEM, LVCF_TEXT, LVCF_WIDTH, LVCFMT_LEFT, LVCOLUMNW, LVIF_STATE, LVIF_TEXT,
+    LVIS_SELECTED, LVITEMW, LVM_DELETEALLITEMS, LVM_GETITEMSTATE, LVM_GETNEXTITEM,
+    LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEMSTATE,
+    LVM_SETITEMTEXTW, LVNI_SELECTED, LVN_ITEMCHANGED, LVS_EX_CHECKBOXES, LVS_EX_FULLROWSELECT,
+    LVS_EX_GRIDLINES, LVS_REPORT, LVS_SHOWSELALWAYS, LVS_SINGLESEL, NMHDR, NMLISTVIEW, NM_DBLCLK,
+    SB_SETTEXTW, STATUSCLASSNAMEW, WC_LISTVIEWW,
+};
+use windows_sys::Win32::UI::Controls::Dialogs::{
+    GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+use windows_sys::Win32::UI::Shell::{
+    SHBrowseForFolderW, SHGetPathFromIDListW, ShellExecuteW, BIF_NEWDIALOGSTYLE,
+    BIF_RETURNONLYFSDIRS, BROWSEINFOW,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
+    GetSystemMetrics, GetWindowTextLengthW, GetWindowTextW, IsWindow, LoadCursorW, LoadImageW,
+    MessageBoxW, MoveWindow, PostMessageW, PostQuitMessage, RegisterClassW, SendMessageW,
+    SetForegroundWindow, SetWindowTextW, ShowWindow, SystemParametersInfoW, TranslateMessage,
+    CBN_SELCHANGE, CB_ADDSTRING, CB_GETCURSEL, CB_RESETCONTENT, CB_SETCURSEL, HICON, ICON_BIG,
+    ICON_SMALL, IDC_ARROW, IDYES, IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED, MB_ICONERROR,
+    MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_YESNO, MSG, NONCLIENTMETRICSW, SM_CXSMICON,
+    SM_CYSMICON, SPI_GETNONCLIENTMETRICS, SW_SHOW, WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE,
+    WM_CTLCOLORSTATIC, WM_DESTROY, WM_NOTIFY, WM_SETFONT, WM_SETICON, WM_SIZE, WNDCLASSW,
+    WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_CLIENTEDGE,
+    WS_OVERLAPPEDWINDOW, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+};
+
+const BS_PUSHBUTTON: u32 = windows_sys::Win32::UI::WindowsAndMessaging::BS_PUSHBUTTON as u32;
+const BS_DEFPUSHBUTTON: u32 = windows_sys::Win32::UI::WindowsAndMessaging::BS_DEFPUSHBUTTON as u32;
+const CBS_DROPDOWNLIST: u32 = windows_sys::Win32::UI::WindowsAndMessaging::CBS_DROPDOWNLIST as u32;
+const ES_AUTOHSCROLL: u32 = windows_sys::Win32::UI::WindowsAndMessaging::ES_AUTOHSCROLL as u32;
+const SS_CENTERIMAGE: u32 = 0x0000_0200;
+
+const WM_APP_SIMPLE_STATUS: u32 = WM_APP + 21;
+const WM_APP_SIMPLE_DONE: u32 = WM_APP + 22;
+
+// Exported control IDs for automated GUI testing
+pub const SID_COMBO_PROFILE: isize = 701;
+pub const SID_BTN_BROWSE: isize = 702;
+pub const SID_LBL_BANNER: isize = 703;
+pub const SID_LV_MODULES: isize = 704;
+pub const SID_BTN_CHECK: isize = 705;
+pub const SID_BTN_REPLAY: isize = 706;
+pub const SID_BTN_PLAY: isize = 707;
+pub const SID_BTN_ADVANCED: isize = 708;
+pub const SID_BTN_CONFIG: isize = 709;
+
+/// Result returned when the Simple GUI closes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SimpleGuiExit {
+    Closed,
+    SwitchToAdvanced(PathBuf),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BannerTone {
+    Neutral,
+    Ok,
+    Warning,
+    Conflict,
+}
+
+#[derive(Clone, Copy)]
+struct SimpleUi {
+    hwnd: HWND,
+    font: HFONT,
+    font_banner: HFONT,
+    br_neutral: HBRUSH,
+    br_ok: HBRUSH,
+    br_warn: HBRUSH,
+    br_conflict: HBRUSH,
+    allow_switch_advanced: bool,
+
+    h_lbl_prof: HWND,
+    h_combo_prof: HWND,
+    h_btn_browse: HWND,
+    h_lbl_banner: HWND,
+    h_lv_mods: HWND,
+    h_btn_check: HWND,
+    h_btn_replay: HWND,
+    h_btn_config: HWND,
+    h_btn_play: HWND,
+    h_btn_advanced: HWND,
+    h_status: HWND,
+}
+
+struct SimpleModRow {
+    disc: DiscoveredModule,
+    valid_32: bool,
+    pe: PeStaticInfo,
+    configs: Vec<PathBuf>,
+}
+
+struct SimpleState {
+    wa_dir: PathBuf,
+    cfg: ManagerConfig,
+    modules: Vec<SimpleModRow>,
+    analysis: AnalysisResult,
+    banner_tone: BannerTone,
+    probe_running: bool,
+    switch_to_advanced: bool,
+}
+
+enum SimpleModal {
+    None,
+    Message { title: String, body: String, flags: u32 },
+    BrowseFolder,
+    PickReplayFile { initial_dir: PathBuf, default_file: Option<PathBuf> },
+    ConfirmPlay { prompt: String },
+    ConfigureModule { dll_name: String, configs: Vec<PathBuf> },
+}
+
+static SIMPLE_INIT_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
+static SIMPLE_ALLOW_ADV: AtomicBool = AtomicBool::new(true);
+static SIMPLE_SUPPRESS_LV: AtomicBool = AtomicBool::new(false);
+static SIMPLE_STATUS_SLOT: Mutex<Option<String>> = Mutex::new(None);
+static SIMPLE_DONE_SLOT: Mutex<Option<Result<AnalysisResult, String>>> = Mutex::new(None);
+
+thread_local! {
+    static S_UI: Cell<Option<SimpleUi>> = const { Cell::new(None) };
+    static S_APP: RefCell<Option<SimpleState>> = const { RefCell::new(None) };
+    static S_TONE: Cell<BannerTone> = const { Cell::new(BannerTone::Neutral) };
+    static S_EXIT: RefCell<SimpleGuiExit> = const { RefCell::new(SimpleGuiExit::Closed) };
+}
+
+fn to_wide(s: &str) -> Vec<u16> {
+    OsStr::new(s)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+unsafe fn set_text(hwnd: HWND, text: &str) {
+    let w = to_wide(text);
+    SetWindowTextW(hwnd, w.as_ptr());
+}
+
+unsafe fn get_text(hwnd: HWND) -> String {
+    let len = GetWindowTextLengthW(hwnd);
+    if len <= 0 {
+        return String::new();
+    }
+    let mut buf = vec![0u16; (len + 1) as usize];
+    let n = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32) as usize;
+    String::from_utf16_lossy(&buf[..n])
+}
+
+unsafe fn load_simple_icons(allow_switch_advanced: bool) -> (HICON, HICON) {
+    let hinst = GetModuleHandleW(ptr::null());
+    let mut res_id: usize = if allow_switch_advanced { 2 } else { 1 };
+    let mut big = LoadImageW(
+        hinst,
+        res_id as *const u16,
+        IMAGE_ICON,
+        0,
+        0,
+        LR_DEFAULTSIZE | LR_SHARED,
+    ) as HICON;
+    if big.is_null() && res_id != 1 {
+        res_id = 1;
+        big = LoadImageW(
+            hinst,
+            res_id as *const u16,
+            IMAGE_ICON,
+            0,
+            0,
+            LR_DEFAULTSIZE | LR_SHARED,
+        ) as HICON;
+    }
+    let small = LoadImageW(
+        hinst,
+        res_id as *const u16,
+        IMAGE_ICON,
+        GetSystemMetrics(SM_CXSMICON),
+        GetSystemMetrics(SM_CYSMICON),
+        LR_SHARED,
+    ) as HICON;
+    (big, small)
+}
+
+unsafe fn set_status(ui: &SimpleUi, text: &str) {
+    let w = to_wide(text);
+    SendMessageW(ui.h_status, SB_SETTEXTW, 0, w.as_ptr() as LPARAM);
+}
+
+unsafe fn show_msg(hwnd: HWND, title: &str, body: &str, flags: u32) -> i32 {
+    let t = to_wide(title);
+    let b = to_wide(body);
+    MessageBoxW(hwnd, b.as_ptr(), t.as_ptr(), flags)
+}
+
+unsafe fn create_fonts() -> (HFONT, HFONT) {
+    let mut ncm: NONCLIENTMETRICSW = core::mem::zeroed();
+    ncm.cbSize = core::mem::size_of::<NONCLIENTMETRICSW>() as u32;
+    if SystemParametersInfoW(
+        SPI_GETNONCLIENTMETRICS,
+        ncm.cbSize,
+        &mut ncm as *mut _ as *mut _,
+        0,
+    ) != 0
+    {
+        let normal = CreateFontIndirectW(&ncm.lfMessageFont as *const LOGFONTW);
+        let mut bold_lf = ncm.lfMessageFont;
+        bold_lf.lfWeight = 700;
+        bold_lf.lfHeight = (bold_lf.lfHeight * 12) / 10;
+        let bold = CreateFontIndirectW(&bold_lf as *const LOGFONTW);
+        if !normal.is_null() && !bold.is_null() {
+            return (normal, bold);
+        }
+    }
+    let f = GetStockObject(DEFAULT_GUI_FONT) as HFONT;
+    (f, f)
+}
+
+unsafe fn create_ctrl(
+    class: &str,
+    text: &str,
+    style: u32,
+    ex_style: u32,
+    parent: HWND,
+    id: isize,
+    font: HFONT,
+) -> HWND {
+    let cls_w = to_wide(class);
+    let txt_w = to_wide(text);
+    let hwnd = CreateWindowExW(
+        ex_style,
+        cls_w.as_ptr(),
+        txt_w.as_ptr(),
+        style | WS_CLIPSIBLINGS,
+        0,
+        0,
+        100,
+        24,
+        parent,
+        id as _,
+        GetModuleHandleW(ptr::null()),
+        ptr::null(),
+    );
+    if !hwnd.is_null() && !font.is_null() {
+        SendMessageW(hwnd, WM_SETFONT, font as WPARAM, 1);
+    }
+    hwnd
+}
+
+unsafe fn lv_add_col(lv: HWND, idx: i32, title: &str, width: i32) {
+    let mut w = to_wide(title);
+    let col = LVCOLUMNW {
+        mask: LVCF_FMT | LVCF_WIDTH | LVCF_TEXT | LVCF_SUBITEM,
+        fmt: LVCFMT_LEFT,
+        cx: width,
+        pszText: w.as_mut_ptr(),
+        cchTextMax: 0,
+        iSubItem: idx,
+        iImage: 0,
+        iOrder: 0,
+        cxMin: 0,
+        cxDefault: 0,
+        cxIdeal: 0,
+    };
+    SendMessageW(lv, LVM_INSERTCOLUMNW, idx as WPARAM, &col as *const _ as LPARAM);
+}
+
+unsafe fn lv_add_row(lv: HWND, row: i32, cols: &[&str], checked: bool) {
+    let mut c0 = to_wide(cols.first().copied().unwrap_or(""));
+    let item = LVITEMW {
+        mask: LVIF_TEXT,
+        iItem: row,
+        iSubItem: 0,
+        state: 0,
+        stateMask: 0,
+        pszText: c0.as_mut_ptr(),
+        cchTextMax: 0,
+        iImage: 0,
+        lParam: 0,
+        iIndent: 0,
+        iGroupId: 0,
+        cColumns: 0,
+        puColumns: ptr::null_mut(),
+        piColFmt: ptr::null_mut(),
+        iGroup: 0,
+    };
+    SendMessageW(lv, LVM_INSERTITEMW, 0, &item as *const _ as LPARAM);
+
+    for (sub_i, txt) in cols.iter().enumerate().skip(1) {
+        let mut cw = to_wide(txt);
+        let sub = LVITEMW {
+            mask: LVIF_TEXT,
+            iItem: row,
+            iSubItem: sub_i as i32,
+            state: 0,
+            stateMask: 0,
+            pszText: cw.as_mut_ptr(),
+            cchTextMax: 0,
+            iImage: 0,
+            lParam: 0,
+            iIndent: 0,
+            iGroupId: 0,
+            cColumns: 0,
+            puColumns: ptr::null_mut(),
+            piColFmt: ptr::null_mut(),
+            iGroup: 0,
+        };
+        SendMessageW(lv, LVM_SETITEMTEXTW, row as WPARAM, &sub as *const _ as LPARAM);
+    }
+
+    let state = if checked { 2u32 << 12 } else { 1u32 << 12 };
+    let st_item = LVITEMW {
+        mask: LVIF_STATE,
+        iItem: row,
+        iSubItem: 0,
+        state,
+        stateMask: 0xF000,
+        pszText: ptr::null_mut(),
+        cchTextMax: 0,
+        iImage: 0,
+        lParam: 0,
+        iIndent: 0,
+        iGroupId: 0,
+        cColumns: 0,
+        puColumns: ptr::null_mut(),
+        piColFmt: ptr::null_mut(),
+        iGroup: 0,
+    };
+    SendMessageW(lv, LVM_SETITEMSTATE, row as WPARAM, &st_item as *const _ as LPARAM);
+}
+
+unsafe fn lv_is_checked(lv: HWND, row: i32) -> bool {
+    let state = SendMessageW(lv, LVM_GETITEMSTATE, row as WPARAM, 0xF000) as u32;
+    (state >> 12) == 2
+}
+
+unsafe fn lv_selected(lv: HWND) -> Option<usize> {
+    let idx = SendMessageW(lv, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as LPARAM) as isize;
+    if idx >= 0 {
+        Some(idx as usize)
+    } else {
+        None
+    }
+}
+
+unsafe fn lv_add_row_plain(lv: HWND, row: i32, cols: &[&str]) {
+    let mut c0 = to_wide(cols.first().copied().unwrap_or(""));
+    let item = LVITEMW {
+        mask: LVIF_TEXT,
+        iItem: row,
+        iSubItem: 0,
+        state: 0,
+        stateMask: 0,
+        pszText: c0.as_mut_ptr(),
+        cchTextMax: 0,
+        iImage: 0,
+        lParam: 0,
+        iIndent: 0,
+        iGroupId: 0,
+        cColumns: 0,
+        puColumns: ptr::null_mut(),
+        piColFmt: ptr::null_mut(),
+        iGroup: 0,
+    };
+    SendMessageW(lv, LVM_INSERTITEMW, 0, &item as *const _ as LPARAM);
+    for (sub_i, txt) in cols.iter().enumerate().skip(1) {
+        let mut cw = to_wide(txt);
+        let sub = LVITEMW {
+            mask: LVIF_TEXT,
+            iItem: row,
+            iSubItem: sub_i as i32,
+            state: 0,
+            stateMask: 0,
+            pszText: cw.as_mut_ptr(),
+            cchTextMax: 0,
+            iImage: 0,
+            lParam: 0,
+            iIndent: 0,
+            iGroupId: 0,
+            cColumns: 0,
+            puColumns: ptr::null_mut(),
+            piColFmt: ptr::null_mut(),
+            iGroup: 0,
+        };
+        SendMessageW(lv, LVM_SETITEMTEXTW, row as WPARAM, &sub as *const _ as LPARAM);
+    }
+}
+
+unsafe fn browse_for_folder(hwnd: HWND) -> Option<PathBuf> {
+    let title = to_wide("Select your Worms Armageddon folder (containing WA.exe)");
+    let mut bi: BROWSEINFOW = core::mem::zeroed();
+    bi.hwndOwner = hwnd;
+    bi.lpszTitle = title.as_ptr();
+    bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
+    let pidl = SHBrowseForFolderW(&mut bi);
+    if pidl.is_null() {
+        return None;
+    }
+    let mut buf = [0u16; 520];
+    let ok = SHGetPathFromIDListW(pidl, buf.as_mut_ptr());
+    CoTaskMemFree(pidl as *const _);
+    if ok != 0 {
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        Some(PathBuf::from(OsString::from_wide(&buf[..end])))
+    } else {
+        None
+    }
+}
+
+unsafe fn pick_replay_file(
+    hwnd: HWND,
+    initial_dir: &Path,
+    default_file: Option<&Path>,
+) -> Option<PathBuf> {
+    let mut file_buf = vec![0u16; 520];
+    if let Some(def) = default_file {
+        let w: Vec<u16> = def.as_os_str().encode_wide().collect();
+        let copy_len = w.len().min(file_buf.len() - 1);
+        file_buf[..copy_len].copy_from_slice(&w[..copy_len]);
+    }
+    let init_w = to_wide(&initial_dir.to_string_lossy());
+    let title_w = to_wide("Select a .WAgame replay to check in-game hooks");
+    let filter_w: Vec<u16> =
+        "Worms Armageddon Replays (*.WAgame)\0*.WAgame\0All Files (*.*)\0*.*\0\0"
+            .encode_utf16()
+            .collect();
+
+    let mut ofn: OPENFILENAMEW = core::mem::zeroed();
+    ofn.lStructSize = core::mem::size_of::<OPENFILENAMEW>() as u32;
+    ofn.hwndOwner = hwnd;
+    ofn.lpstrFilter = filter_w.as_ptr();
+    ofn.lpstrFile = file_buf.as_mut_ptr();
+    ofn.nMaxFile = file_buf.len() as u32;
+    ofn.lpstrInitialDir = init_w.as_ptr();
+    ofn.lpstrTitle = title_w.as_ptr();
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+
+    if GetOpenFileNameW(&mut ofn) != 0 {
+        let end = file_buf.iter().position(|&c| c == 0).unwrap_or(file_buf.len());
+        Some(PathBuf::from(OsString::from_wide(&file_buf[..end])))
+    } else {
+        None
+    }
+}
+
+impl SimpleUi {
+    unsafe fn layout(&self) {
+        let mut rc: RECT = core::mem::zeroed();
+        GetClientRect(self.hwnd, &mut rc);
+        let w = (rc.right - rc.left).max(520);
+        let h = (rc.bottom - rc.top).max(400);
+        let pad = 12;
+
+        // Top row: Profile label + combo + WA Folder button (+ Advanced View button if enabled)
+        MoveWindow(self.h_lbl_prof, pad, pad + 3, 52, 20, 0);
+        MoveWindow(self.h_combo_prof, pad + 56, pad, 170, 200, 0);
+        if self.allow_switch_advanced {
+            MoveWindow(self.h_btn_advanced, w - 126, pad, 114, 24, 0);
+            MoveWindow(self.h_btn_browse, w - 236, pad, 102, 24, 0);
+        } else {
+            MoveWindow(self.h_btn_browse, w - 114, pad, 102, 24, 0);
+        }
+
+        // Plain-English Verdict Banner
+        let by = pad + 34;
+        MoveWindow(self.h_lbl_banner, pad, by, w - pad * 2, 46, 0);
+
+        // Simple Modules Checklist
+        let status_h = 22;
+        let btn_h = 34;
+        let ly = by + 56;
+        let lh = (h - ly - btn_h - status_h - 24).max(120);
+        MoveWindow(self.h_lv_mods, pad, ly, w - pad * 2, lh, 0);
+
+        // Bottom action buttons
+        let ay = ly + lh + 10;
+        MoveWindow(self.h_btn_check, pad, ay, 128, btn_h, 0);
+        MoveWindow(self.h_btn_replay, pad + 136, ay, 136, btn_h, 0);
+        MoveWindow(self.h_btn_config, pad + 280, ay, 92, btn_h, 0);
+        MoveWindow(self.h_btn_play, w - pad - 116, ay, 116, btn_h, 0);
+
+        SendMessageW(self.h_status, WM_SIZE, 0, 0);
+        RedrawWindow(
+            self.hwnd,
+            ptr::null(),
+            ptr::null_mut(),
+            RDW_ERASE | RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+        );
+    }
+}
+
+impl SimpleState {
+    unsafe fn reload_dir(&mut self, ui: &SimpleUi, dir: PathBuf) {
+        self.wa_dir = dir;
+        self.cfg = ManagerConfig::load(&self.wa_dir);
+        self.populate_profiles(ui);
+        self.rescan(ui);
+    }
+
+    unsafe fn populate_profiles(&self, ui: &SimpleUi) {
+        SendMessageW(ui.h_combo_prof, CB_RESETCONTENT, 0, 0);
+        let mut sel = 0usize;
+        for (i, p) in self.cfg.profiles.iter().enumerate() {
+            let w = to_wide(&p.name);
+            SendMessageW(ui.h_combo_prof, CB_ADDSTRING, 0, w.as_ptr() as LPARAM);
+            if p.name.eq_ignore_ascii_case(&self.cfg.active_profile) {
+                sel = i;
+            }
+        }
+        SendMessageW(ui.h_combo_prof, CB_SETCURSEL, sel as WPARAM, 0);
+    }
+
+    fn refresh_module_configs(&mut self) {
+        let mut runtime_map: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        if let Some(rep) = &self.analysis.combined_report {
+            for c in &rep.config_accesses {
+                runtime_map
+                    .entry(c.owner_module.to_ascii_lowercase())
+                    .or_default()
+                    .push(c.target.clone());
+            }
+        }
+        for m in &mut self.modules {
+            let rt = runtime_map
+                .get(&m.disc.name.to_ascii_lowercase())
+                .cloned()
+                .unwrap_or_default();
+            m.configs = discover_module_configs(&self.wa_dir, &m.disc.name, &m.pe, &rt);
+        }
+    }
+
+    unsafe fn rescan(&mut self, ui: &SimpleUi) {
+        self.modules = discover_wk_modules(&self.wa_dir)
+            .into_iter()
+            .map(|disc| {
+                let pe = inspect_pe_file(&disc.path);
+                let valid_32 = pe.is_valid_pe && pe.is_x86_32;
+                SimpleModRow {
+                    disc,
+                    valid_32,
+                    pe,
+                    configs: Vec::new(),
+                }
+            })
+            .collect();
+
+        let enabled_pairs: Vec<(String, PathBuf)> = self
+            .modules
+            .iter()
+            .filter(|m| self.cfg.is_module_enabled(&m.disc.name))
+            .map(|m| (m.disc.name.clone(), m.disc.path.clone()))
+            .collect();
+        let enabled_names: Vec<String> = enabled_pairs.iter().map(|(n, _)| n.clone()).collect();
+
+        let mut from_cache = false;
+        if let Ok(fp) = compute_fingerprint(&self.wa_dir, &enabled_pairs, self.cfg.launch_backend, false) {
+            if let Some(c) = load_cached(&self.wa_dir, &fp) {
+                self.analysis = c;
+                from_cache = true;
+            }
+        }
+        if !from_cache {
+            if let Ok(fp_d) = compute_fingerprint(&self.wa_dir, &enabled_pairs, self.cfg.launch_backend, true) {
+                if let Some(c) = load_cached(&self.wa_dir, &fp_d) {
+                    self.analysis = c;
+                    from_cache = true;
+                }
+            }
+        }
+        if !from_cache {
+            let rules = load_rules(&self.wa_dir);
+            let wa_ver = detect_wa_version(&self.wa_dir);
+            self.analysis = analyze_with_version(&enabled_names, wa_ver, &rules, None, &[]);
+        }
+
+        self.refresh_module_configs();
+        self.refresh_ui(ui, from_cache);
+    }
+
+    unsafe fn refresh_ui(&mut self, ui: &SimpleUi, from_cache: bool) {
+        let wa_ok = self.wa_dir.join("WA.exe").is_file();
+        let hard = self
+            .analysis
+            .findings
+            .iter()
+            .filter(|f| f.severity >= ConflictSeverity::HardConflict)
+            .count();
+        let warns = self
+            .analysis
+            .findings
+            .iter()
+            .filter(|f| f.severity == ConflictSeverity::Warning)
+            .count();
+        let has_probe = self.analysis.combined_report.is_some();
+
+        let (tone, banner_text) = if !wa_ok {
+            (
+                BannerTone::Warning,
+                "  WA.exe not found here — click 'WA Folder...' to pick your Worms Armageddon folder.".to_string(),
+            )
+        } else if hard > 0 {
+            (
+                BannerTone::Conflict,
+                format!("  Conflict Detected ({})", hard),
+            )
+        } else if has_probe && warns > 0 {
+            (
+                BannerTone::Ok,
+                "  NO CONFLICTS — All enabled modules look compatible and ready to play!".to_string(),
+            )
+        } else if has_probe {
+            (
+                BannerTone::Ok,
+                "  NO CONFLICTS — All enabled modules checked out clean and ready to play!".to_string(),
+            )
+        } else {
+            (
+                BannerTone::Neutral,
+                "  No known conflicts — click 'Check for Conflicts' to test, or hit Launch WA.".to_string(),
+            )
+        };
+
+        self.banner_tone = tone;
+        S_TONE.set(tone);
+        set_text(ui.h_lbl_banner, &banner_text);
+
+        SIMPLE_SUPPRESS_LV.store(true, Ordering::SeqCst);
+        SendMessageW(ui.h_lv_mods, LVM_DELETEALLITEMS, 0, 0);
+        for (i, row) in self.modules.iter().enumerate() {
+            let enabled = self.cfg.is_module_enabled(&row.disc.name);
+            let status_txt = if !row.valid_32 {
+                "Invalid DLL (not 32-bit)".to_string()
+            } else if !enabled {
+                "Off".to_string()
+            } else {
+                match self.analysis.status_for(&row.disc.name) {
+                    ConflictSeverity::Crash => "CRASHED on load!".into(),
+                    ConflictSeverity::HardConflict => {
+                        let matching_finding = self.analysis.findings.iter().find(|f| {
+                            f.severity >= ConflictSeverity::HardConflict
+                                && f.modules
+                                    .iter()
+                                    .any(|m| m.eq_ignore_ascii_case(&row.disc.name))
+                        });
+                        if let Some(f) = matching_finding {
+                            if f.category == "Incompatible WA Version" {
+                                format!("OUTDATED — {}", f.summary)
+                            } else if let Some(p) = f
+                                .modules
+                                .iter()
+                                .find(|m| !m.eq_ignore_ascii_case(&row.disc.name))
+                            {
+                                format!("CONFLICTS with {}", p)
+                            } else {
+                                "CONFLICT!".into()
+                            }
+                        } else {
+                            "CONFLICT!".into()
+                        }
+                    }
+                    ConflictSeverity::Warning => {
+                        let wb_enabled = self.cfg.is_module_enabled("wkLua.dll");
+                        if wb_enabled && is_verified_wormbench_safe(&row.disc.name) {
+                            "OK (verified with WormBench)".into()
+                        } else {
+                            "OK (shares hook)".into()
+                        }
+                    }
+                    ConflictSeverity::Clean => {
+                        let wb_enabled = self.cfg.is_module_enabled("wkLua.dll");
+                        if wb_enabled && is_verified_wormbench_safe(&row.disc.name) {
+                            if has_probe {
+                                "OK (checked, WormBench-verified)".into()
+                            } else {
+                                "OK (WormBench-verified)".into()
+                            }
+                        } else if has_probe {
+                            "OK (checked)".into()
+                        } else {
+                            "OK".into()
+                        }
+                    }
+                }
+            };
+            lv_add_row(
+                ui.h_lv_mods,
+                i as i32,
+                &[&row.disc.name, &status_txt],
+                enabled,
+            );
+        }
+        SIMPLE_SUPPRESS_LV.store(false, Ordering::SeqCst);
+        let has_sel = lv_selected(ui.h_lv_mods).is_some();
+        EnableWindow(ui.h_btn_config, (has_sel && !self.probe_running) as i32);
+
+        let wa_ver_tag = detect_wa_version(&self.wa_dir)
+            .map(|v| format!("WA {} | ", v))
+            .unwrap_or_default();
+        set_status(
+            ui,
+            &format!(
+                "{}{} | {} module(s){}",
+                wa_ver_tag,
+                self.wa_dir.display(),
+                self.modules.len(),
+                if from_cache { " (cached check)" } else { "" }
+            ),
+        );
+        RedrawWindow(
+            ui.h_lbl_banner,
+            ptr::null(),
+            ptr::null_mut(),
+            RDW_ERASE | RDW_INVALIDATE | RDW_UPDATENOW,
+        );
+    }
+
+    unsafe fn start_check(&mut self, ui: &SimpleUi) -> SimpleModal {
+        if self.probe_running {
+            return SimpleModal::None;
+        }
+        let wa_exe = self.wa_dir.join("WA.exe");
+        if !wa_exe.is_file() {
+            return SimpleModal::Message {
+                title: "WA.exe Not Found".into(),
+                body: "Click 'WA Folder...' and pick your Worms Armageddon folder first.".into(),
+                flags: MB_OK | MB_ICONWARNING,
+            };
+        }
+
+        if self.cfg.launch_backend == LaunchBackend::StandardStaging {
+            let _ = apply_staging_on_disk(&self.wa_dir, &self.cfg);
+        }
+        if self.cfg.auto_fix_load_wormkit {
+            let _ = write_hkcu_load_wormkit(true);
+            let _ = ensure_wa_ini_load_wormkit(&self.wa_dir, true);
+        }
+
+        let enabled_pairs: Vec<(String, PathBuf)> = discover_wk_modules(&self.wa_dir)
+            .into_iter()
+            .filter(|m| !m.in_disabled_folder && self.cfg.is_module_enabled(&m.name))
+            .map(|m| (m.name, m.path))
+            .collect();
+        let enabled_names: Vec<String> = enabled_pairs.iter().map(|(n, _)| n.clone()).collect();
+        let cfg = self.cfg.clone();
+
+        self.probe_running = true;
+        EnableWindow(ui.h_btn_check, 0);
+        EnableWindow(ui.h_btn_replay, 0);
+        EnableWindow(ui.h_btn_config, 0);
+        EnableWindow(ui.h_btn_play, 0);
+        S_TONE.set(BannerTone::Neutral);
+        set_text(
+            ui.h_lbl_banner,
+            "  Checking your WormKit modules for conflicts... (takes a few seconds)",
+        );
+        RedrawWindow(
+            ui.h_lbl_banner,
+            ptr::null(),
+            ptr::null_mut(),
+            RDW_ERASE | RDW_INVALIDATE | RDW_UPDATENOW,
+        );
+
+        let hwnd_raw = ui.hwnd as usize;
+        let wa_dir = self.wa_dir.clone();
+
+        std::thread::spawn(move || {
+            let res = run_full_diagnosis(
+                &wa_exe,
+                &wa_dir,
+                &enabled_names,
+                &cfg,
+                false,
+                |msg| {
+                    if let Ok(mut s) = SIMPLE_STATUS_SLOT.lock() {
+                        *s = Some(msg.to_string());
+                    }
+                    unsafe {
+                        PostMessageW(hwnd_raw as HWND, WM_APP_SIMPLE_STATUS, 0, 0);
+                    }
+                },
+            );
+            let final_res = res.map(|analysis| {
+                if let Ok(fp) =
+                    compute_fingerprint(&wa_dir, &enabled_pairs, cfg.launch_backend, false)
+                {
+                    let _ = save_cached(&wa_dir, fp, &analysis);
+                }
+                analysis
+            });
+            if let Ok(mut s) = SIMPLE_DONE_SLOT.lock() {
+                *s = Some(final_res);
+            }
+            unsafe {
+                PostMessageW(hwnd_raw as HWND, WM_APP_SIMPLE_DONE, 0, 0);
+            }
+        });
+        SimpleModal::None
+    }
+
+    unsafe fn request_replay_probe(&mut self) -> SimpleModal {
+        if self.probe_running {
+            return SimpleModal::None;
+        }
+        let wa_exe = self.wa_dir.join("WA.exe");
+        if !wa_exe.is_file() {
+            return SimpleModal::Message {
+                title: "WA.exe Not Found".into(),
+                body: "Click 'WA Folder...' and pick your Worms Armageddon folder first.".into(),
+                flags: MB_OK | MB_ICONWARNING,
+            };
+        }
+        let games_dir = self.wa_dir.join("User").join("Games");
+        let initial_dir = if games_dir.is_dir() {
+            games_dir
+        } else {
+            self.wa_dir.clone()
+        };
+        let default_file = find_sample_replay(&self.wa_dir);
+        SimpleModal::PickReplayFile {
+            initial_dir,
+            default_file,
+        }
+    }
+
+    unsafe fn start_replay_probe_with_file(&mut self, ui: &SimpleUi, replay: PathBuf) {
+        if self.probe_running {
+            return;
+        }
+        let wa_exe = self.wa_dir.join("WA.exe");
+        if self.cfg.launch_backend == LaunchBackend::StandardStaging {
+            let _ = apply_staging_on_disk(&self.wa_dir, &self.cfg);
+        }
+        if self.cfg.auto_fix_load_wormkit {
+            let _ = write_hkcu_load_wormkit(true);
+            let _ = ensure_wa_ini_load_wormkit(&self.wa_dir, true);
+        }
+        let enabled_names: Vec<String> = discover_wk_modules(&self.wa_dir)
+            .into_iter()
+            .filter(|m| !m.in_disabled_folder && self.cfg.is_module_enabled(&m.name))
+            .map(|m| m.name)
+            .collect();
+
+        let fast_forward = self.cfg.replay_fast_forward;
+        let max_wait_ms = self.cfg.replay_max_wait_ms.max(15_000);
+
+        self.probe_running = true;
+        EnableWindow(ui.h_btn_check, 0);
+        EnableWindow(ui.h_btn_replay, 0);
+        EnableWindow(ui.h_btn_config, 0);
+        EnableWindow(ui.h_btn_play, 0);
+        S_TONE.set(BannerTone::Neutral);
+        set_text(
+            ui.h_lbl_banner,
+            "  Checking in-game replay hooks... (WA will play the replay briefly)",
+        );
+        RedrawWindow(
+            ui.h_lbl_banner,
+            ptr::null(),
+            ptr::null_mut(),
+            RDW_ERASE | RDW_INVALIDATE | RDW_UPDATENOW,
+        );
+
+        let hwnd_raw = ui.hwnd as usize;
+        let wa_dir = self.wa_dir.clone();
+
+        std::thread::spawn(move || {
+            let res = run_replay_probe(
+                &wa_exe,
+                &wa_dir,
+                &replay,
+                &enabled_names,
+                fast_forward,
+                max_wait_ms,
+                |msg| {
+                    if let Ok(mut s) = SIMPLE_STATUS_SLOT.lock() {
+                        *s = Some(msg.to_string());
+                    }
+                    unsafe {
+                        PostMessageW(hwnd_raw as HWND, WM_APP_SIMPLE_STATUS, 0, 0);
+                    }
+                },
+            );
+            if let Ok(mut s) = SIMPLE_DONE_SLOT.lock() {
+                *s = Some(res);
+            }
+            unsafe {
+                PostMessageW(hwnd_raw as HWND, WM_APP_SIMPLE_DONE, 0, 0);
+            }
+        });
+    }
+
+    unsafe fn play(&mut self, ui: &SimpleUi, skip_confirm: bool) -> SimpleModal {
+        let wa_exe = self.wa_dir.join("WA.exe");
+        if !wa_exe.is_file() {
+            return SimpleModal::Message {
+                title: "WA.exe Not Found".into(),
+                body: "Click 'WA Folder...' and pick your Worms Armageddon folder first.".into(),
+                flags: MB_OK | MB_ICONWARNING,
+            };
+        }
+
+        if !skip_confirm {
+            let hard: Vec<&str> = self
+                .analysis
+                .findings
+                .iter()
+                .filter(|f| f.severity >= ConflictSeverity::HardConflict)
+                .map(|f| f.summary.as_str())
+                .collect();
+            if !hard.is_empty() {
+                return SimpleModal::ConfirmPlay {
+                    prompt: format!(
+                        "Some enabled modules conflict:\n\n- {}\n\nClick No to fix them first, or Yes to launch anyway.",
+                        hard.join("\n- ")
+                    ),
+                };
+            }
+        }
+
+        if self.cfg.auto_fix_load_wormkit {
+            let _ = write_hkcu_load_wormkit(true);
+            let _ = ensure_wa_ini_load_wormkit(&self.wa_dir, true);
+        }
+        let _ = self.cfg.save(&self.wa_dir);
+
+        let args = self.cfg.current_profile().extra_args.clone();
+        let enabled_names: Vec<String> = self
+            .modules
+            .iter()
+            .filter(|m| !m.disc.in_disabled_folder && self.cfg.is_module_enabled(&m.disc.name))
+            .map(|m| m.disc.name.clone())
+            .collect();
+
+        let res = match self.cfg.launch_backend {
+            LaunchBackend::StandardStaging => {
+                let _ = apply_staging_on_disk(&self.wa_dir, &self.cfg);
+                launch_wa_standard(&self.wa_dir, &args)
+            }
+            LaunchBackend::InMemoryFilter => launch_wa_with_monitor(
+                &self.wa_dir,
+                &args,
+                ProbeMode::Filter,
+                Some(&enabled_names),
+                None,
+            ),
+        };
+
+        match res {
+            Ok(pid) => {
+                set_status(ui, &format!("Worms Armageddon launched (PID {})!", pid));
+                SimpleModal::None
+            }
+            Err(e) => SimpleModal::Message {
+                title: "Launch Failed".into(),
+                body: e,
+                flags: MB_OK | MB_ICONERROR,
+            },
+        }
+    }
+}
+
+const SCFG_COMBO_FILE: isize = 801;
+const SCFG_BTN_NOTEPAD: isize = 802;
+const SCFG_LV_INI: isize = 803;
+const SCFG_EDIT_SEC: isize = 804;
+const SCFG_EDIT_KEY: isize = 805;
+const SCFG_EDIT_VAL: isize = 806;
+const SCFG_BTN_APPLY: isize = 807;
+const SCFG_BTN_SAVE: isize = 808;
+const SCFG_BTN_CLOSE: isize = 809;
+const SCFG_LBL_HINT: isize = 810;
+const SCFG_LBL_STATUS: isize = 811;
+
+struct SimpleCfgDlg {
+    owner: HWND,
+    wa_dir: PathBuf,
+    dll_name: String,
+    files: Vec<PathBuf>,
+    active_idx: usize,
+    doc: IniDocument,
+    is_ini: bool,
+    dirty: bool,
+    h_combo_file: HWND,
+    h_lbl_hint: HWND,
+    h_lv_ini: HWND,
+    h_edit_sec: HWND,
+    h_edit_key: HWND,
+    h_edit_val: HWND,
+    h_btn_apply: HWND,
+    h_btn_save: HWND,
+    h_lbl_status: HWND,
+}
+
+thread_local! {
+    static S_CFG_DLG: RefCell<Option<SimpleCfgDlg>> = const { RefCell::new(None) };
+    static S_CFG_SAVED: Cell<bool> = const { Cell::new(false) };
+}
+
+fn is_ini_like(path: &Path) -> bool {
+    match path.extension().and_then(|e| e.to_str()) {
+        Some(ext) => ext.eq_ignore_ascii_case("ini") || ext.eq_ignore_ascii_case("cfg"),
+        None => true,
+    }
+}
+
+impl SimpleCfgDlg {
+    unsafe fn populate_file_combo(&self) {
+        SendMessageW(self.h_combo_file, CB_RESETCONTENT, 0, 0);
+        for p in &self.files {
+            let disp = p
+                .strip_prefix(&self.wa_dir)
+                .unwrap_or(p)
+                .to_string_lossy()
+                .into_owned();
+            let label = if p.is_file() {
+                disp
+            } else {
+                format!("{} (will be created on Save)", disp)
+            };
+            let w = to_wide(&label);
+            SendMessageW(self.h_combo_file, CB_ADDSTRING, 0, w.as_ptr() as LPARAM);
+        }
+        SendMessageW(self.h_combo_file, CB_SETCURSEL, self.active_idx as WPARAM, 0);
+    }
+
+    unsafe fn load_active_file(&mut self) {
+        let Some(path) = self.files.get(self.active_idx).cloned() else {
+            return;
+        };
+        self.dirty = false;
+        self.is_ini = is_ini_like(&path);
+        set_text(self.h_edit_sec, "");
+        set_text(self.h_edit_key, "");
+        set_text(self.h_edit_val, "");
+
+        if self.is_ini {
+            self.doc = if path.is_file() {
+                IniDocument::load(&path).unwrap_or_else(|_| IniDocument::new())
+            } else {
+                let mut doc = IniDocument::new();
+                if let Some(schema) = find_schema(&self.dll_name) {
+                    for k in schema.keys {
+                        doc.set(k.section, k.key, k.default_val);
+                    }
+                }
+                doc
+            };
+            let hint = find_schema(&self.dll_name)
+                .map(|s| s.summary.to_string())
+                .unwrap_or_else(|| {
+                    "Click a row to edit its value, or enter a Section / Setting / Value and click Apply."
+                        .to_string()
+                });
+            set_text(self.h_lbl_hint, &hint);
+            EnableWindow(self.h_edit_sec, 1);
+            EnableWindow(self.h_edit_key, 1);
+            EnableWindow(self.h_edit_val, 1);
+            EnableWindow(self.h_btn_apply, 1);
+            EnableWindow(self.h_btn_save, 1);
+            self.refresh_lv();
+            let disp = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("config");
+            if path.is_file() {
+                set_text(self.h_lbl_status, &format!("Loaded {}", disp));
+            } else {
+                set_text(
+                    self.h_lbl_status,
+                    &format!("{} does not exist yet — click Save to create it.", disp),
+                );
+            }
+        } else {
+            self.doc = IniDocument::new();
+            SendMessageW(self.h_lv_ini, LVM_DELETEALLITEMS, 0, 0);
+            set_text(
+                self.h_lbl_hint,
+                "Non-INI config file — click 'Open in Notepad' to edit it safely.",
+            );
+            EnableWindow(self.h_edit_sec, 0);
+            EnableWindow(self.h_edit_key, 0);
+            EnableWindow(self.h_edit_val, 0);
+            EnableWindow(self.h_btn_apply, 0);
+            EnableWindow(self.h_btn_save, 0);
+            set_text(self.h_lbl_status, "External editor required for this file type.");
+        }
+    }
+
+    unsafe fn refresh_lv(&self) {
+        SendMessageW(self.h_lv_ini, LVM_DELETEALLITEMS, 0, 0);
+        let schema = find_schema(&self.dll_name);
+        for (i, (sec, key, val)) in self.doc.entries().iter().enumerate() {
+            let desc = schema
+                .and_then(|s| {
+                    s.keys.iter().find(|k| {
+                        k.section.eq_ignore_ascii_case(sec) && k.key.eq_ignore_ascii_case(key)
+                    })
+                })
+                .map(|k| k.description)
+                .unwrap_or("");
+            lv_add_row_plain(self.h_lv_ini, i as i32, &[sec, key, val, desc]);
+        }
+    }
+}
+
+unsafe extern "system" fn cfg_dlg_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_NOTIFY => {
+            let hdr = &*(lp as *const NMHDR);
+            if hdr.idFrom == SCFG_LV_INI as usize && hdr.code == LVN_ITEMCHANGED {
+                let nmlv = &*(lp as *const NMLISTVIEW);
+                if (nmlv.uChanged & LVIF_STATE) != 0
+                    && (nmlv.uNewState & LVIS_SELECTED) != 0
+                    && nmlv.iItem >= 0
+                {
+                    S_CFG_DLG.with(|cell| {
+                        if let Ok(b) = cell.try_borrow() {
+                            if let Some(d) = b.as_ref() {
+                                let entries = d.doc.entries();
+                                if let Some((sec, key, val)) = entries.get(nmlv.iItem as usize) {
+                                    set_text(d.h_edit_sec, sec);
+                                    set_text(d.h_edit_key, key);
+                                    set_text(d.h_edit_val, val);
+                                }
+                            }
+                        }
+                    });
+                }
+            }
+            0
+        }
+
+        WM_COMMAND => {
+            let id = (wp & 0xFFFF) as isize;
+            let code = ((wp >> 16) & 0xFFFF) as u32;
+            match id {
+                SCFG_COMBO_FILE if code == CBN_SELCHANGE => {
+                    S_CFG_DLG.with(|cell| {
+                        if let Ok(mut b) = cell.try_borrow_mut() {
+                            if let Some(d) = b.as_mut() {
+                                let sel = SendMessageW(d.h_combo_file, CB_GETCURSEL, 0, 0) as usize;
+                                if sel < d.files.len() && sel != d.active_idx {
+                                    d.active_idx = sel;
+                                    d.load_active_file();
+                                }
+                            }
+                        }
+                    });
+                }
+                SCFG_BTN_NOTEPAD => {
+                    let target = S_CFG_DLG.with(|cell| {
+                        cell.try_borrow().ok().and_then(|b| {
+                            b.as_ref().and_then(|d| {
+                                let p = d.files.get(d.active_idx)?.clone();
+                                if d.is_ini && !p.is_file() {
+                                    let _ = d.doc.save(&p);
+                                    S_CFG_SAVED.set(true);
+                                }
+                                Some(p)
+                            })
+                        })
+                    });
+                    if let Some(path) = target {
+                        let verb = to_wide("open");
+                        let exe = to_wide("notepad.exe");
+                        let arg = to_wide(&format!("\"{}\"", path.display()));
+                        ShellExecuteW(
+                            hwnd,
+                            verb.as_ptr(),
+                            exe.as_ptr(),
+                            arg.as_ptr(),
+                            ptr::null(),
+                            SW_SHOW,
+                        );
+                    }
+                }
+                SCFG_BTN_APPLY => {
+                    let mut warn_empty = false;
+                    S_CFG_DLG.with(|cell| {
+                        if let Ok(mut b) = cell.try_borrow_mut() {
+                            if let Some(d) = b.as_mut() {
+                                if !d.is_ini {
+                                    return;
+                                }
+                                let sec = get_text(d.h_edit_sec).trim().to_string();
+                                let key = get_text(d.h_edit_key).trim().to_string();
+                                let val = get_text(d.h_edit_val);
+                                if key.is_empty() {
+                                    warn_empty = true;
+                                    return;
+                                }
+                                d.doc.set(&sec, &key, &val);
+                                d.dirty = true;
+                                d.refresh_lv();
+                                set_text(
+                                    d.h_lbl_status,
+                                    "Updated — click Save to write changes to disk.",
+                                );
+                            }
+                        }
+                    });
+                    if warn_empty {
+                        show_msg(
+                            hwnd,
+                            "Missing Setting Name",
+                            "Enter a Setting (Key) name before clicking Apply.",
+                            MB_OK | MB_ICONWARNING,
+                        );
+                    }
+                }
+                SCFG_BTN_SAVE => {
+                    let err = S_CFG_DLG.with(|cell| {
+                        if let Ok(mut b) = cell.try_borrow_mut() {
+                            if let Some(d) = b.as_mut() {
+                                if !d.is_ini {
+                                    return None;
+                                }
+                                if let Some(path) = d.files.get(d.active_idx).cloned() {
+                                    match d.doc.save(&path) {
+                                        Ok(()) => {
+                                            d.dirty = false;
+                                            S_CFG_SAVED.set(true);
+                                            d.populate_file_combo();
+                                            let disp = path
+                                                .file_name()
+                                                .and_then(|s| s.to_str())
+                                                .unwrap_or("config");
+                                            set_text(d.h_lbl_status, &format!("Saved {}!", disp));
+                                            return None;
+                                        }
+                                        Err(e) => return Some(e.to_string()),
+                                    }
+                                }
+                            }
+                        }
+                        None
+                    });
+                    if let Some(e) = err {
+                        show_msg(hwnd, "Save Failed", &e, MB_OK | MB_ICONERROR);
+                    }
+                }
+                SCFG_BTN_CLOSE => {
+                    PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                }
+                _ => {}
+            }
+            0
+        }
+
+        WM_CLOSE => {
+            let (is_dirty, owner) = S_CFG_DLG.with(|cell| {
+                cell.try_borrow()
+                    .ok()
+                    .and_then(|b| b.as_ref().map(|d| (d.dirty, d.owner)))
+                    .unwrap_or((false, ptr::null_mut()))
+            });
+            if is_dirty {
+                let ans = show_msg(
+                    hwnd,
+                    "Unsaved Changes",
+                    "You have unsaved changes. Close without saving?",
+                    MB_YESNO | MB_ICONWARNING,
+                );
+                if ans != IDYES {
+                    return 0;
+                }
+            }
+            // Re-enable owner BEFORE destroying the modal dialog so Windows activates
+            // the owner instead of dropping the app behind other windows.
+            if !owner.is_null() {
+                EnableWindow(owner, 1);
+                SetForegroundWindow(owner);
+            }
+            DestroyWindow(hwnd);
+            0
+        }
+
+        WM_DESTROY => {
+            S_CFG_DLG.with(|cell| {
+                if let Ok(mut b) = cell.try_borrow_mut() {
+                    *b = None;
+                }
+            });
+            0
+        }
+
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+unsafe fn open_module_config_modal(
+    ui: &SimpleUi,
+    wa_dir: &Path,
+    dll_name: &str,
+    mut files: Vec<PathBuf>,
+) -> bool {
+    if let Some(schema) = find_schema(dll_name) {
+        if !schema.default_ini.is_empty() {
+            let preferred = wa_dir.join(schema.default_ini);
+            if !files
+                .iter()
+                .any(|p| p.to_string_lossy().eq_ignore_ascii_case(&preferred.to_string_lossy()))
+            {
+                files.insert(0, preferred);
+            }
+        }
+    }
+    if files.is_empty() {
+        let stem = dll_name.strip_suffix(".dll").unwrap_or(dll_name);
+        files.push(wa_dir.join(format!("{}.ini", stem)));
+    }
+
+    S_CFG_SAVED.set(false);
+    let hinst = GetModuleHandleW(ptr::null());
+    let (icon_big, icon_small) = load_simple_icons(ui.allow_switch_advanced);
+
+    let cls = to_wide("WormKitSimpleConfigDlg");
+    let wc = WNDCLASSW {
+        style: 0,
+        lpfnWndProc: Some(cfg_dlg_wndproc),
+        cbClsExtra: 0,
+        cbWndExtra: 0,
+        hInstance: hinst,
+        hIcon: icon_big,
+        hCursor: LoadCursorW(ptr::null_mut(), IDC_ARROW),
+        hbrBackground: (COLOR_BTNFACE + 1) as HBRUSH,
+        lpszMenuName: ptr::null(),
+        lpszClassName: cls.as_ptr(),
+    };
+    RegisterClassW(&wc);
+
+    let title = to_wide(&format!("Configure {}", dll_name));
+    let dlg = CreateWindowExW(
+        0,
+        cls.as_ptr(),
+        title.as_ptr(),
+        WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN,
+        210,
+        160,
+        650,
+        470,
+        ui.hwnd,
+        ptr::null_mut(),
+        hinst,
+        ptr::null(),
+    );
+    if dlg.is_null() {
+        return false;
+    }
+    if !icon_big.is_null() {
+        SendMessageW(dlg, WM_SETICON, ICON_BIG as WPARAM, icon_big as LPARAM);
+    }
+    if !icon_small.is_null() {
+        SendMessageW(dlg, WM_SETICON, ICON_SMALL as WPARAM, icon_small as LPARAM);
+    }
+
+    let font = ui.font;
+    let h_lbl_file = create_ctrl("STATIC", "Config file:", WS_CHILD | WS_VISIBLE, 0, dlg, 890, font);
+    let h_combo_file = create_ctrl(
+        "COMBOBOX",
+        "",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
+        0,
+        dlg,
+        SCFG_COMBO_FILE,
+        font,
+    );
+    let h_btn_notepad = create_ctrl(
+        "BUTTON",
+        "Open in Notepad",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+        0,
+        dlg,
+        SCFG_BTN_NOTEPAD,
+        font,
+    );
+    let h_lbl_hint = create_ctrl("STATIC", "", WS_CHILD | WS_VISIBLE, 0, dlg, SCFG_LBL_HINT, font);
+
+    let h_lv_ini = CreateWindowExW(
+        WS_EX_CLIENTEDGE,
+        WC_LISTVIEWW,
+        ptr::null(),
+        WS_CHILD
+            | WS_VISIBLE
+            | WS_CLIPSIBLINGS
+            | WS_TABSTOP
+            | LVS_REPORT
+            | LVS_SHOWSELALWAYS
+            | LVS_SINGLESEL,
+        0,
+        0,
+        100,
+        100,
+        dlg,
+        SCFG_LV_INI as _,
+        hinst,
+        ptr::null(),
+    );
+    let ex = LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES;
+    SendMessageW(h_lv_ini, LVM_SETEXTENDEDLISTVIEWSTYLE, ex as WPARAM, ex as LPARAM);
+    SendMessageW(h_lv_ini, WM_SETFONT, font as WPARAM, 1);
+    lv_add_col(h_lv_ini, 0, "Section", 110);
+    lv_add_col(h_lv_ini, 1, "Setting", 145);
+    lv_add_col(h_lv_ini, 2, "Value", 125);
+    lv_add_col(h_lv_ini, 3, "Description", 215);
+
+    let h_lbl_sec = create_ctrl("STATIC", "Section:", WS_CHILD | WS_VISIBLE, 0, dlg, 891, font);
+    let h_edit_sec = create_ctrl(
+        "EDIT",
+        "",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
+        WS_EX_CLIENTEDGE,
+        dlg,
+        SCFG_EDIT_SEC,
+        font,
+    );
+    let h_lbl_key = create_ctrl("STATIC", "Setting:", WS_CHILD | WS_VISIBLE, 0, dlg, 892, font);
+    let h_edit_key = create_ctrl(
+        "EDIT",
+        "",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
+        WS_EX_CLIENTEDGE,
+        dlg,
+        SCFG_EDIT_KEY,
+        font,
+    );
+    let h_lbl_val = create_ctrl("STATIC", "Value:", WS_CHILD | WS_VISIBLE, 0, dlg, 893, font);
+    let h_edit_val = create_ctrl(
+        "EDIT",
+        "",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
+        WS_EX_CLIENTEDGE,
+        dlg,
+        SCFG_EDIT_VAL,
+        font,
+    );
+    let h_btn_apply = create_ctrl(
+        "BUTTON",
+        "Apply",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+        0,
+        dlg,
+        SCFG_BTN_APPLY,
+        font,
+    );
+    let h_lbl_status = create_ctrl("STATIC", "", WS_CHILD | WS_VISIBLE, 0, dlg, SCFG_LBL_STATUS, font);
+    let h_btn_save = create_ctrl(
+        "BUTTON",
+        "Save",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
+        0,
+        dlg,
+        SCFG_BTN_SAVE,
+        font,
+    );
+    let h_btn_close = create_ctrl(
+        "BUTTON",
+        "Close",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+        0,
+        dlg,
+        SCFG_BTN_CLOSE,
+        font,
+    );
+
+    let mut rc: RECT = core::mem::zeroed();
+    GetClientRect(dlg, &mut rc);
+    let w = (rc.right - rc.left).max(600);
+    let h = (rc.bottom - rc.top).max(400);
+    let pad = 12;
+
+    MoveWindow(h_lbl_file, pad, pad + 3, 66, 20, 1);
+    MoveWindow(h_combo_file, pad + 70, pad, w - pad * 2 - 202, 220, 1);
+    MoveWindow(h_btn_notepad, w - pad - 124, pad, 124, 24, 1);
+    MoveWindow(h_lbl_hint, pad, pad + 30, w - pad * 2, 18, 1);
+
+    let lv_y = pad + 54;
+    let lv_h = (h - lv_y - 94).max(140);
+    MoveWindow(h_lv_ini, pad, lv_y, w - pad * 2, lv_h, 1);
+
+    let ey = lv_y + lv_h + 10;
+    MoveWindow(h_lbl_sec, pad, ey + 3, 48, 20, 1);
+    MoveWindow(h_edit_sec, pad + 50, ey, 110, 23, 1);
+    MoveWindow(h_lbl_key, pad + 168, ey + 3, 46, 20, 1);
+    MoveWindow(h_edit_key, pad + 216, ey, 125, 23, 1);
+    MoveWindow(h_lbl_val, pad + 349, ey + 3, 38, 20, 1);
+    MoveWindow(h_edit_val, pad + 390, ey, w - pad * 2 - 472, 23, 1);
+    MoveWindow(h_btn_apply, w - pad - 74, ey, 74, 23, 1);
+
+    let by = ey + 34;
+    MoveWindow(h_lbl_status, pad, by + 5, w - pad * 2 - 196, 20, 1);
+    MoveWindow(h_btn_save, w - pad - 186, by, 90, 28, 1);
+    MoveWindow(h_btn_close, w - pad - 88, by, 88, 28, 1);
+
+    let mut state = SimpleCfgDlg {
+        owner: ui.hwnd,
+        wa_dir: wa_dir.to_path_buf(),
+        dll_name: dll_name.to_string(),
+        files,
+        active_idx: 0,
+        doc: IniDocument::new(),
+        is_ini: true,
+        dirty: false,
+        h_combo_file,
+        h_lbl_hint,
+        h_lv_ini,
+        h_edit_sec,
+        h_edit_key,
+        h_edit_val,
+        h_btn_apply,
+        h_btn_save,
+        h_lbl_status,
+    };
+    state.populate_file_combo();
+    state.load_active_file();
+    S_CFG_DLG.with(|cell| *cell.borrow_mut() = Some(state));
+
+    EnableWindow(ui.hwnd, 0);
+    ShowWindow(dlg, SW_SHOW);
+    RedrawWindow(
+        dlg,
+        ptr::null(),
+        ptr::null_mut(),
+        RDW_ERASE | RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+    );
+
+    let mut msg: MSG = core::mem::zeroed();
+    while IsWindow(dlg) != 0 {
+        let ret = GetMessageW(&mut msg, ptr::null_mut(), 0, 0);
+        if ret <= 0 {
+            if ret == 0 {
+                PostQuitMessage(msg.wParam as i32);
+            }
+            break;
+        }
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    EnableWindow(ui.hwnd, 1);
+    S_CFG_SAVED.get()
+}
+
+unsafe fn run_simple_modal(ui: &SimpleUi, modal: SimpleModal) {
+    match modal {
+        SimpleModal::None => {}
+        SimpleModal::Message { title, body, flags } => {
+            show_msg(ui.hwnd, &title, &body, flags);
+        }
+        SimpleModal::BrowseFolder => {
+            if let Some(dir) = browse_for_folder(ui.hwnd) {
+                S_APP.with(|cell| {
+                    if let Ok(mut b) = cell.try_borrow_mut() {
+                        if let Some(st) = b.as_mut() {
+                            st.reload_dir(ui, dir);
+                        }
+                    }
+                });
+            }
+        }
+        SimpleModal::PickReplayFile {
+            initial_dir,
+            default_file,
+        } => {
+            if let Some(replay) = pick_replay_file(ui.hwnd, &initial_dir, default_file.as_deref()) {
+                S_APP.with(|cell| {
+                    if let Ok(mut b) = cell.try_borrow_mut() {
+                        if let Some(st) = b.as_mut() {
+                            st.start_replay_probe_with_file(ui, replay);
+                        }
+                    }
+                });
+            }
+        }
+        SimpleModal::ConfirmPlay { prompt } => {
+            if show_msg(ui.hwnd, "Conflicting Modules", &prompt, MB_YESNO | MB_ICONWARNING) == IDYES
+            {
+                let next = S_APP.with(|cell| {
+                    if let Ok(mut b) = cell.try_borrow_mut() {
+                        if let Some(st) = b.as_mut() {
+                            return st.play(ui, true);
+                        }
+                    }
+                    SimpleModal::None
+                });
+                run_simple_modal(ui, next);
+            }
+        }
+        SimpleModal::ConfigureModule { dll_name, configs } => {
+            let wa_dir = S_APP.with(|cell| {
+                cell.try_borrow()
+                    .ok()
+                    .and_then(|b| b.as_ref().map(|st| st.wa_dir.clone()))
+            });
+            if let Some(wa_dir) = wa_dir {
+                let saved = open_module_config_modal(ui, &wa_dir, &dll_name, configs);
+                if saved {
+                    S_APP.with(|cell| {
+                        if let Ok(mut b) = cell.try_borrow_mut() {
+                            if let Some(st) = b.as_mut() {
+                                st.rescan(ui);
+                            }
+                        }
+                    });
+                }
+            }
+        }
+    }
+}
+
+unsafe extern "system" fn simple_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_CREATE => {
+            let (font, font_banner) = create_fonts();
+            let allow_adv = SIMPLE_ALLOW_ADV.load(Ordering::SeqCst);
+            let wa_dir = SIMPLE_INIT_DIR
+                .lock()
+                .ok()
+                .and_then(|mut g| g.take())
+                .or_else(detect_wa_dir)
+                .unwrap_or_else(|| {
+                    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+                });
+
+            // Subtle tinted banner brushes (COLORREF = 0x00BBGGRR)
+            let br_neutral = CreateSolidBrush(0x00F4EFEA);
+            let br_ok = CreateSolidBrush(0x00DFF6DD);      // soft green
+            let br_warn = CreateSolidBrush(0x00CEFAFF);    // soft amber
+            let br_conflict = CreateSolidBrush(0x00E1DDFD); // soft red
+
+            let h_lbl_prof = create_ctrl("STATIC", "Profile:", WS_CHILD | WS_VISIBLE, 0, hwnd, 790, font);
+            let h_combo_prof = create_ctrl(
+                "COMBOBOX",
+                "",
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
+                0,
+                hwnd,
+                SID_COMBO_PROFILE,
+                font,
+            );
+            let h_btn_browse = create_ctrl(
+                "BUTTON",
+                "WA Folder...",
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                0,
+                hwnd,
+                SID_BTN_BROWSE,
+                font,
+            );
+            let h_btn_advanced = create_ctrl(
+                "BUTTON",
+                "Advanced View >>",
+                WS_CHILD | (if allow_adv { WS_VISIBLE } else { 0 }) | WS_TABSTOP | BS_PUSHBUTTON,
+                0,
+                hwnd,
+                SID_BTN_ADVANCED,
+                font,
+            );
+
+            let h_lbl_banner = create_ctrl(
+                "STATIC",
+                "  Ready — click 'Check for Conflicts' to verify your modules.",
+                WS_CHILD | WS_VISIBLE | WS_BORDER | SS_CENTERIMAGE,
+                0,
+                hwnd,
+                SID_LBL_BANNER,
+                font_banner,
+            );
+
+            let h_lv_mods = CreateWindowExW(
+                WS_EX_CLIENTEDGE,
+                WC_LISTVIEWW,
+                ptr::null(),
+                WS_CHILD
+                    | WS_VISIBLE
+                    | WS_CLIPSIBLINGS
+                    | WS_TABSTOP
+                    | LVS_REPORT
+                    | LVS_SHOWSELALWAYS
+                    | LVS_SINGLESEL,
+                0,
+                0,
+                100,
+                100,
+                hwnd,
+                SID_LV_MODULES as _,
+                GetModuleHandleW(ptr::null()),
+                ptr::null(),
+            );
+            let ex = LVS_EX_CHECKBOXES | LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES;
+            SendMessageW(h_lv_mods, LVM_SETEXTENDEDLISTVIEWSTYLE, ex as WPARAM, ex as LPARAM);
+            SendMessageW(h_lv_mods, WM_SETFONT, font as WPARAM, 1);
+            lv_add_col(h_lv_mods, 0, "WormKit Module", 210);
+            lv_add_col(h_lv_mods, 1, "Compatibility Status", 340);
+
+            let h_btn_check = create_ctrl(
+                "BUTTON",
+                "Check for Conflicts",
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                0,
+                hwnd,
+                SID_BTN_CHECK,
+                font,
+            );
+            let h_btn_replay = create_ctrl(
+                "BUTTON",
+                "Check Replay Hooks",
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                0,
+                hwnd,
+                SID_BTN_REPLAY,
+                font,
+            );
+            let h_btn_config = create_ctrl(
+                "BUTTON",
+                "Configure...",
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                0,
+                hwnd,
+                SID_BTN_CONFIG,
+                font,
+            );
+            EnableWindow(h_btn_config, 0);
+            let h_btn_play = create_ctrl(
+                "BUTTON",
+                "Launch WA",
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
+                0,
+                hwnd,
+                SID_BTN_PLAY,
+                font_banner,
+            );
+
+            let h_status = CreateWindowExW(
+                0,
+                STATUSCLASSNAMEW,
+                ptr::null(),
+                WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
+                0,
+                0,
+                0,
+                0,
+                hwnd,
+                799 as _,
+                GetModuleHandleW(ptr::null()),
+                ptr::null(),
+            );
+            SendMessageW(h_status, WM_SETFONT, font as WPARAM, 1);
+
+            let ui = SimpleUi {
+                hwnd,
+                font,
+                font_banner,
+                br_neutral,
+                br_ok,
+                br_warn,
+                br_conflict,
+                allow_switch_advanced: allow_adv,
+                h_lbl_prof,
+                h_combo_prof,
+                h_btn_browse,
+                h_lbl_banner,
+                h_lv_mods,
+                h_btn_check,
+                h_btn_replay,
+                h_btn_config,
+                h_btn_play,
+                h_btn_advanced,
+                h_status,
+            };
+
+            let mut state = SimpleState {
+                wa_dir: wa_dir.clone(),
+                cfg: ManagerConfig::default(),
+                modules: Vec::new(),
+                analysis: AnalysisResult::default(),
+                banner_tone: BannerTone::Neutral,
+                probe_running: false,
+                switch_to_advanced: false,
+            };
+
+            S_UI.set(Some(ui));
+            state.reload_dir(&ui, wa_dir);
+            ui.layout();
+            S_APP.with(|cell| *cell.borrow_mut() = Some(state));
+            0
+        }
+
+        WM_CTLCOLORSTATIC => {
+            if let Some(ui) = S_UI.get() {
+                let ctrl = lp as HWND;
+                if ctrl == ui.h_lbl_banner {
+                    let hdc = wp as HDC;
+                    let (bg, fg, br) = match S_TONE.get() {
+                        BannerTone::Neutral => (0x00F4EFEA, 0x00222222, ui.br_neutral),
+                        BannerTone::Ok => (0x00DFF6DD, 0x00105C10, ui.br_ok),
+                        BannerTone::Warning => (0x00CEFAFF, 0x00005A8A, ui.br_warn),
+                        BannerTone::Conflict => (0x00E1DDFD, 0x001111A8, ui.br_conflict),
+                    };
+                    SetBkColor(hdc, bg);
+                    SetTextColor(hdc, fg);
+                    return br as LRESULT;
+                }
+            }
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
+
+        WM_SIZE => {
+            if let Some(ui) = S_UI.get() {
+                ui.layout();
+            }
+            0
+        }
+
+        WM_APP_SIMPLE_STATUS => {
+            if let Some(ui) = S_UI.get() {
+                if let Ok(mut s) = SIMPLE_STATUS_SLOT.lock() {
+                    if let Some(msg) = s.take() {
+                        set_status(&ui, &msg);
+                    }
+                }
+            }
+            0
+        }
+
+        WM_APP_SIMPLE_DONE => {
+            let Some(ui) = S_UI.get() else {
+                return 0;
+            };
+            let can_borrow = S_APP.with(|c| c.try_borrow_mut().is_ok());
+            if !can_borrow {
+                PostMessageW(ui.hwnd, WM_APP_SIMPLE_DONE, 0, 0);
+                return 0;
+            }
+            let modal = if let Ok(mut slot) = SIMPLE_DONE_SLOT.lock() {
+                if let Some(res) = slot.take() {
+                    S_APP.with(|cell| {
+                        let Ok(mut b) = cell.try_borrow_mut() else {
+                            return SimpleModal::None;
+                        };
+                        let Some(st) = b.as_mut() else {
+                            return SimpleModal::None;
+                        };
+                        st.probe_running = false;
+                        EnableWindow(ui.h_btn_check, 1);
+                        EnableWindow(ui.h_btn_replay, 1);
+                        EnableWindow(ui.h_btn_play, 1);
+                        match res {
+                            Ok(analysis) => {
+                                st.analysis = analysis;
+                                st.refresh_module_configs();
+                                st.refresh_ui(&ui, false);
+                                SimpleModal::None
+                            }
+                            Err(e) => {
+                                st.refresh_ui(&ui, false);
+                                SimpleModal::Message {
+                                    title: "Check Failed".into(),
+                                    body: e,
+                                    flags: MB_OK | MB_ICONERROR,
+                                }
+                            }
+                        }
+                    })
+                } else {
+                    SimpleModal::None
+                }
+            } else {
+                SimpleModal::None
+            };
+            run_simple_modal(&ui, modal);
+            0
+        }
+
+        WM_NOTIFY => {
+            let Some(ui) = S_UI.get() else {
+                return 0;
+            };
+            let hdr = &*(lp as *const NMHDR);
+            if hdr.idFrom == SID_LV_MODULES as usize && hdr.code == LVN_ITEMCHANGED {
+                if SIMPLE_SUPPRESS_LV.load(Ordering::SeqCst) {
+                    return 0;
+                }
+                let nmlv = &*(lp as *const NMLISTVIEW);
+                if ((nmlv.uChanged & LVIF_STATE) != 0)
+                    && ((nmlv.uNewState ^ nmlv.uOldState) & 0xF000) != 0
+                    && nmlv.iItem >= 0
+                {
+                    S_APP.with(|cell| {
+                        if let Ok(mut b) = cell.try_borrow_mut() {
+                            if let Some(st) = b.as_mut() {
+                                if let Some(row) = st.modules.get(nmlv.iItem as usize) {
+                                    let checked = lv_is_checked(ui.h_lv_mods, nmlv.iItem);
+                                    let name = row.disc.name.clone();
+                                    st.cfg.set_module_enabled(&name, checked);
+                                    let _ = st.cfg.save(&st.wa_dir);
+                                    st.rescan(&ui);
+                                }
+                            }
+                        }
+                    });
+                } else if (nmlv.uChanged & LVIF_STATE) != 0
+                    && ((nmlv.uNewState ^ nmlv.uOldState) & LVIS_SELECTED) != 0
+                {
+                    let can_cfg = S_APP.with(|cell| {
+                        cell.try_borrow()
+                            .ok()
+                            .and_then(|b| b.as_ref().map(|st| !st.probe_running))
+                            .unwrap_or(false)
+                    });
+                    EnableWindow(
+                        ui.h_btn_config,
+                        (can_cfg && lv_selected(ui.h_lv_mods).is_some()) as i32,
+                    );
+                }
+            } else if hdr.idFrom == SID_LV_MODULES as usize && hdr.code == NM_DBLCLK {
+                let modal = S_APP.with(|cell| {
+                    let Ok(b) = cell.try_borrow() else {
+                        return SimpleModal::None;
+                    };
+                    let Some(st) = b.as_ref() else {
+                        return SimpleModal::None;
+                    };
+                    if st.probe_running {
+                        return SimpleModal::None;
+                    }
+                    if let Some(idx) = lv_selected(ui.h_lv_mods) {
+                        if let Some(row) = st.modules.get(idx) {
+                            return SimpleModal::ConfigureModule {
+                                dll_name: row.disc.name.clone(),
+                                configs: row.configs.clone(),
+                            };
+                        }
+                    }
+                    SimpleModal::None
+                });
+                run_simple_modal(&ui, modal);
+            }
+            0
+        }
+
+        WM_COMMAND => {
+            let Some(ui) = S_UI.get() else {
+                return 0;
+            };
+            let id = (wp & 0xFFFF) as isize;
+            let code = ((wp >> 16) & 0xFFFF) as u32;
+
+            let mut switch_dir: Option<PathBuf> = None;
+            let modal = S_APP.with(|cell| {
+                let Ok(mut b) = cell.try_borrow_mut() else {
+                    return SimpleModal::None;
+                };
+                let Some(st) = b.as_mut() else {
+                    return SimpleModal::None;
+                };
+                match id {
+                    SID_BTN_BROWSE => SimpleModal::BrowseFolder,
+                    SID_COMBO_PROFILE if code == CBN_SELCHANGE => {
+                        let sel = SendMessageW(ui.h_combo_prof, CB_GETCURSEL, 0, 0) as usize;
+                        if let Some(p) = st.cfg.profiles.get(sel) {
+                            st.cfg.active_profile = p.name.clone();
+                            let _ = st.cfg.save(&st.wa_dir);
+                            st.rescan(&ui);
+                        }
+                        SimpleModal::None
+                    }
+                    SID_BTN_CHECK => st.start_check(&ui),
+                    SID_BTN_REPLAY => st.request_replay_probe(),
+                    SID_BTN_CONFIG => {
+                        if let Some(idx) = lv_selected(ui.h_lv_mods) {
+                            if let Some(row) = st.modules.get(idx) {
+                                SimpleModal::ConfigureModule {
+                                    dll_name: row.disc.name.clone(),
+                                    configs: row.configs.clone(),
+                                }
+                            } else {
+                                SimpleModal::None
+                            }
+                        } else {
+                            SimpleModal::Message {
+                                title: "Select a Module".into(),
+                                body: "Click a module in the list first (or double-click it) to configure its settings.".into(),
+                                flags: MB_OK | MB_ICONINFORMATION,
+                            }
+                        }
+                    }
+                    SID_BTN_PLAY => st.play(&ui, false),
+                    SID_BTN_ADVANCED if ui.allow_switch_advanced => {
+                        st.cfg.ui_mode = UiMode::Advanced;
+                        let _ = st.cfg.save(&st.wa_dir);
+                        st.switch_to_advanced = true;
+                        switch_dir = Some(st.wa_dir.clone());
+                        SimpleModal::None
+                    }
+                    _ => SimpleModal::None,
+                }
+            });
+
+            if let Some(dir) = switch_dir {
+                S_EXIT.with(|e| *e.borrow_mut() = SimpleGuiExit::SwitchToAdvanced(dir));
+                DestroyWindow(hwnd);
+                return 0;
+            }
+            run_simple_modal(&ui, modal);
+            0
+        }
+
+        WM_DESTROY => {
+            if let Some(ui) = S_UI.take() {
+                DeleteObject(ui.font as _);
+                DeleteObject(ui.font_banner as _);
+                DeleteObject(ui.br_neutral as _);
+                DeleteObject(ui.br_ok as _);
+                DeleteObject(ui.br_warn as _);
+                DeleteObject(ui.br_conflict as _);
+            }
+            S_APP.with(|cell| {
+                let _ = cell.try_borrow_mut().map(|mut b| b.take());
+            });
+            PostQuitMessage(0);
+            0
+        }
+
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+pub fn run_simple_gui(initial_dir: Option<PathBuf>, allow_switch_advanced: bool) -> SimpleGuiExit {
+    S_EXIT.with(|e| *e.borrow_mut() = SimpleGuiExit::Closed);
+    SIMPLE_ALLOW_ADV.store(allow_switch_advanced, Ordering::SeqCst);
+    if let Ok(mut s) = SIMPLE_INIT_DIR.lock() {
+        *s = initial_dir;
+    }
+
+    unsafe {
+        let _ = CoInitializeEx(ptr::null(), COINIT_APARTMENTTHREADED as u32);
+        let icc = INITCOMMONCONTROLSEX {
+            dwSize: core::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
+            dwICC: ICC_LISTVIEW_CLASSES | ICC_STANDARD_CLASSES,
+        };
+        InitCommonControlsEx(&icc);
+
+        let hinst = GetModuleHandleW(ptr::null());
+        let (icon_big, icon_small) = load_simple_icons(allow_switch_advanced);
+
+        let cls = to_wide("WormKitSimpleMainWnd");
+        let wc = WNDCLASSW {
+            style: 0,
+            lpfnWndProc: Some(simple_wndproc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinst,
+            hIcon: icon_big,
+            hCursor: LoadCursorW(ptr::null_mut(), IDC_ARROW),
+            hbrBackground: (COLOR_BTNFACE + 1) as HBRUSH,
+            lpszMenuName: ptr::null(),
+            lpszClassName: cls.as_ptr(),
+        };
+        RegisterClassW(&wc);
+
+        let title = to_wide("WormKit Conflict Checker");
+        let hwnd = CreateWindowExW(
+            0,
+            cls.as_ptr(),
+            title.as_ptr(),
+            WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_CLIPCHILDREN | WS_BORDER,
+            180,
+            140,
+            600,
+            600,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            hinst,
+            ptr::null(),
+        );
+        if hwnd.is_null() {
+            return SimpleGuiExit::Closed;
+        }
+        if !icon_big.is_null() {
+            SendMessageW(hwnd, WM_SETICON, ICON_BIG as WPARAM, icon_big as LPARAM);
+        }
+        if !icon_small.is_null() {
+            SendMessageW(hwnd, WM_SETICON, ICON_SMALL as WPARAM, icon_small as LPARAM);
+        }
+
+        let mut msg: MSG = core::mem::zeroed();
+        while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+
+    S_EXIT.with(|e| e.borrow().clone())
+}

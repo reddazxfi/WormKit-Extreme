@@ -1,0 +1,8 @@
+/target
+/dist
+/.wkmanager
+/test_fixtures
+*.pdb
+*.exp
+*.lib
+*.log

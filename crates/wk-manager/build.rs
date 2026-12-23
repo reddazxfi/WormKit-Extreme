@@ -73,7 +73,9 @@ fn write_icon_res(out_path: &Path, icons: &[(u16, &[u8])]) {
 
 fn main() {
     println!("cargo::rustc-check-cfg=cfg(has_embedded_probe_dll)");
+    println!("cargo::rustc-check-cfg=cfg(has_embedded_private_cfg_dll)");
     println!("cargo:rerun-if-env-changed=WK_EMBED_PROBE_DLL");
+    println!("cargo:rerun-if-env-changed=WK_EMBED_PRIVATE_CFG_DLL");
     println!("cargo:rerun-if-changed=app.manifest");
 
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
@@ -123,6 +125,13 @@ fn main() {
         if std::path::Path::new(&dll_path).is_file() {
             println!("cargo:rerun-if-changed={}", dll_path);
             println!("cargo:rustc-cfg=has_embedded_probe_dll");
+        }
+    }
+
+    if let Ok(dll_path) = env::var("WK_EMBED_PRIVATE_CFG_DLL") {
+        if std::path::Path::new(&dll_path).is_file() {
+            println!("cargo:rerun-if-changed={}", dll_path);
+            println!("cargo:rustc-cfg=has_embedded_private_cfg_dll");
         }
     }
 }

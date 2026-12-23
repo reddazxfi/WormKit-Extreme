@@ -292,6 +292,26 @@ impl IniDocument {
     }
 }
 
+/// Worms Armageddon `Options\Renderer` DWORD value for Direct3D 9 (Shader Palette),
+/// required by WormBench (`wkLua.dll`). Matches `Tweaks\Renderer_Direct3D_9_Shader_Palette.reg`.
+pub const WA_RENDERER_D3D9_SHADER: u32 = 4;
+
+/// Ensures `WA.ini` has `Renderer=<renderer>` under `[Options]`.
+/// Returns Ok(true) if modified, Ok(false) if already set or WA.ini absent.
+pub fn ensure_wa_ini_renderer(wa_dir: &Path, renderer: u32) -> io::Result<bool> {
+    let wa_ini = wa_dir.join("WA.ini");
+    if !wa_ini.exists() {
+        return Ok(false);
+    }
+    let mut doc = IniDocument::load(&wa_ini)?;
+    let target = renderer.to_string();
+    let changed = doc.set("Options", "Renderer", &target);
+    if changed {
+        doc.save(&wa_ini)?;
+    }
+    Ok(changed)
+}
+
 /// Ensures `WA.ini` has `LoadWormKitModules=1` (or `0`) under `[Options]`.
 /// Returns Ok(true) if modified, Ok(false) if already set or WA.ini absent.
 pub fn ensure_wa_ini_load_wormkit(wa_dir: &Path, enabled: bool) -> io::Result<bool> {
@@ -512,6 +532,13 @@ mod tests {
 
         assert!(!load_wa_ini_from_profile(&dir, "Profile A", true).unwrap());
         assert!(!fs::read_to_string(&wa_ini).unwrap().contains("CustomKey=42"));
+
+        // Enforce DX9 Shader renderer in WA.ini preserves comments and updates in place
+        fs::write(&wa_ini, "[Options]\r\nRenderer=1 ; old dd32\r\nLoadWormKitModules=1\r\n").unwrap();
+        assert!(ensure_wa_ini_renderer(&dir, WA_RENDERER_D3D9_SHADER).unwrap());
+        let updated = fs::read_to_string(&wa_ini).unwrap();
+        assert!(updated.contains("Renderer=4 ; old dd32"));
+        assert!(!ensure_wa_ini_renderer(&dir, WA_RENDERER_D3D9_SHADER).unwrap());
 
         let _ = fs::remove_dir_all(&dir);
     }

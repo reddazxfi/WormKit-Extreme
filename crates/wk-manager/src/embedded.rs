@@ -1,17 +1,26 @@
-//! Locates or extracts `wkProbeMonitor.dll` for probe / filter / watchdog modes.
+//! Locates or extracts embedded WormKit Extreme helper DLLs:
+//! - `wkProbeMonitor.dll` (probe / filter / watchdog modes)
+//! - `wkExPrivateCfg` (`dsound.dll` pre-WinMain IAT Registry -> `WA.ini` virtualizer)
 
-#[cfg(has_embedded_probe_dll)]
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use wk_common::profiles::META_DIR_NAME;
+use wk_common::profiles::{BUILTIN_PRIVATE_CFG_DLL, DISABLED_DIR_NAME, META_DIR_NAME};
+
+const PRIVATE_CFG_DSOUND_NAME: &str = "dsound.dll";
+const PRIVATE_CFG_MARKER: &[u8] = b"WK_EX_PRIVATE_CFG_DSOUND_PROXY_V1";
 
 #[cfg(has_embedded_probe_dll)]
 static EMBEDDED_DLL: &[u8] = include_bytes!(env!("WK_EMBED_PROBE_DLL"));
 
+#[cfg(has_embedded_private_cfg_dll)]
+static EMBEDDED_PRIVATE_CFG_DLL: &[u8] = include_bytes!(env!("WK_EMBED_PRIVATE_CFG_DLL"));
+
 pub fn resolve_probe_dll(wa_dir: &Path) -> io::Result<PathBuf> {
     let abs_wa_dir = if wa_dir.is_relative() {
-        std::env::current_dir().map(|cwd| cwd.join(wa_dir)).unwrap_or_else(|_| wa_dir.to_path_buf())
+        std::env::current_dir()
+            .map(|cwd| cwd.join(wa_dir))
+            .unwrap_or_else(|_| wa_dir.to_path_buf())
     } else {
         wa_dir.to_path_buf()
     };
@@ -58,7 +67,92 @@ pub fn resolve_probe_dll(wa_dir: &Path) -> io::Result<PathBuf> {
     }
 }
 
-#[cfg(has_embedded_probe_dll)]
+/// Returns true if `path` is a `dsound.dll` proxy built by WormKit Extreme.
+pub fn is_our_private_cfg_dsound(path: &Path) -> bool {
+    let Ok(bytes) = fs::read(path) else {
+        return false;
+    };
+    bytes
+        .windows(PRIVATE_CFG_MARKER.len())
+        .any(|w| w == PRIVATE_CFG_MARKER)
+}
+
+/// Deploys `wkExPrivateCfg` as `<wa_dir>\dsound.dll` (pre-WinMain static-import proxy)
+/// so `WA.exe` intercepts 100% of startup `Options` reads from `WA.ini` even when
+/// launched directly without WormKit Extreme.
+///
+/// Refuses to overwrite a third-party `dsound.dll` (e.g. DSOAL or legacy WormKitDS).
+pub fn deploy_private_cfg_dll(wa_dir: &Path) -> io::Result<PathBuf> {
+    let dest = wa_dir.join(PRIVATE_CFG_DSOUND_NAME);
+    if dest.is_file() && !is_our_private_cfg_dsound(&dest) {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "A third-party dsound.dll already exists in your WA folder (e.g. WormKitDS or an audio wrapper). Remove or rename it before enabling wkExPrivateCfg.",
+        ));
+    }
+
+    // Clean up any legacy `wkExPrivateCfg.dll` left from earlier builds.
+    for old in [
+        wa_dir.join(BUILTIN_PRIVATE_CFG_DLL),
+        wa_dir.join(DISABLED_DIR_NAME).join(BUILTIN_PRIVATE_CFG_DLL),
+    ] {
+        if old.is_file() {
+            let _ = fs::remove_file(old);
+        }
+    }
+
+    #[cfg(has_embedded_private_cfg_dll)]
+    {
+        ensure_extracted(&dest, EMBEDDED_PRIVATE_CFG_DLL)?;
+        return Ok(dest);
+    }
+
+    #[cfg(not(has_embedded_private_cfg_dll))]
+    {
+        let mut candidates = Vec::new();
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                candidates.push(dir.join(BUILTIN_PRIVATE_CFG_DLL));
+                if let Some(parent) = dir.parent() {
+                    candidates.push(parent.join(BUILTIN_PRIVATE_CFG_DLL));
+                }
+            }
+        }
+        for c in candidates {
+            if c.is_file() {
+                let bytes = fs::read(&c)?;
+                ensure_extracted(&dest, &bytes)?;
+                return Ok(dest);
+            }
+        }
+        if dest.is_file() && is_our_private_cfg_dsound(&dest) {
+            return Ok(dest);
+        }
+        Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "wkExPrivateCfg.dll not found next to WormKitExtreme.exe. Build wk-private-cfg first.",
+        ))
+    }
+}
+
+/// Removes WormKit Extreme's `dsound.dll` proxy (and any legacy `wkExPrivateCfg.dll`).
+/// Never deletes a third-party `dsound.dll`.
+pub fn remove_private_cfg_dll(wa_dir: &Path) -> io::Result<()> {
+    let dsound = wa_dir.join(PRIVATE_CFG_DSOUND_NAME);
+    if dsound.is_file() && is_our_private_cfg_dsound(&dsound) {
+        fs::remove_file(dsound)?;
+    }
+    for old in [
+        wa_dir.join(BUILTIN_PRIVATE_CFG_DLL),
+        wa_dir.join(DISABLED_DIR_NAME).join(BUILTIN_PRIVATE_CFG_DLL),
+    ] {
+        if old.is_file() {
+            let _ = fs::remove_file(old);
+        }
+    }
+    Ok(())
+}
+
 fn ensure_extracted(dest: &Path, bytes: &[u8]) -> io::Result<()> {
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent)?;

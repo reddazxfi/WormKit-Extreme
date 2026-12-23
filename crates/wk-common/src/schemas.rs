@@ -616,8 +616,8 @@ pub static SCHEMAS: &[ModuleSchema] = &[
     },
     ModuleSchema {
         dll_name: "wkExPrivateCfg.dll",
-        display_name: "wkExPrivateCfg (Built-in)",
-        summary: "Built-in per-profile WA.ini <-> Registry swapper (replaces wkPrivateCfg.dll; zero DLL injection).",
+        display_name: "wkExPrivateCfg (Built-in dsound proxy)",
+        summary: "Safe pre-WinMain WA.exe IAT Registry -> WA.ini virtualizer (deploys as dsound.dll; works even when launching WA directly; real HKCU stays untouched).",
         default_ini: "WA.ini",
         editor_kind: EditorKind::GenericIni,
         keys: &[
@@ -633,7 +633,7 @@ pub static SCHEMAS: &[ModuleSchema] = &[
                 section: "Options",
                 key: "Renderer",
                 label: "Renderer",
-                description: "Graphics renderer (0=DirectDraw8, 1=DirectDraw32, 2=Direct3D7, 3=D3D9 Shader, 4=D3D9 CPU, 5=OpenGL).",
+                description: "Graphics renderer (0=DirectDraw 8-bit, 1=DirectDraw 32-bit, 2=D3D7, 3=D3D9 Software, 4=D3D9 Shader [WormBench], 5=OpenGL Software, 6=OpenGL Shader).",
                 is_bool: false,
                 default_val: "4",
             },

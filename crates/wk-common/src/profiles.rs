@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 pub const DISABLED_DIR_NAME: &str = "WormKit_Disabled";
 pub const META_DIR_NAME: &str = ".wkmanager";
 pub const WA_INI_PROFILES_DIR: &str = "wa_ini_profiles";
-/// Virtual built-in module name for WormKit Extreme's lossless HKCU <-> `WA.ini` swapper.
+/// Built-in WormKit Extreme module for safe WA.exe IAT Registry -> `WA.ini` virtualization.
 pub const BUILTIN_PRIVATE_CFG_DLL: &str = "wkExPrivateCfg.dll";
 
 /// Returns true if `name` refers to the virtual built-in `wkExPrivateCfg.dll` module.
@@ -104,6 +104,8 @@ pub struct ManagerConfig {
     #[serde(default)]
     pub private_cfg_enabled: bool,
     pub auto_fix_load_wormkit: bool,
+    #[serde(default = "default_true")]
+    pub enforce_wormbench_dx9_shader: bool,
     pub disable_stale_wormbench_100: bool,
     #[serde(default = "default_true")]
     pub replay_fast_forward: bool,
@@ -132,6 +134,7 @@ impl Default for ManagerConfig {
             wormkit_enabled: true,
             private_cfg_enabled: false,
             auto_fix_load_wormkit: true,
+            enforce_wormbench_dx9_shader: true,
             disable_stale_wormbench_100: false,
             replay_fast_forward: true,
             replay_max_wait_ms: 15_000,
@@ -359,8 +362,8 @@ pub fn discover_wk_modules(wa_dir: &Path) -> Vec<DiscoveredModule> {
             if !lower.starts_with("wk") || !lower.ends_with(".dll") {
                 continue;
             }
-            // Skip our own probe monitor DLL if placed next to WA.exe
-            if lower == "wkprobemonitor.dll" {
+            // Skip our own helper DLLs if placed next to WA.exe
+            if lower == "wkprobemonitor.dll" || lower == "wkexprivatecfg.dll" {
                 continue;
             }
             if seen.insert(lower) {

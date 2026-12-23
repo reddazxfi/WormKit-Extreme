@@ -5,5 +5,6 @@ pub mod ini;
 pub mod pe_scan;
 pub mod profiles;
 pub mod protocol;
+pub mod reg_tree;
 pub mod schemas;
 pub mod sha256;

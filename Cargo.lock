@@ -184,6 +184,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "wk-private-cfg"
+version = "0.1.0"
+dependencies = [
+ "windows-sys",
+ "wk-common",
+]
+
+[[package]]
 name = "wk-probe-monitor"
 version = "0.1.0"
 dependencies = [

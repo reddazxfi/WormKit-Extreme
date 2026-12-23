@@ -15,9 +15,8 @@ use crate::probe_runner::{
     run_full_diagnosis, run_replay_probe,
 };
 use crate::registry::{
-    apply_wa_ini_to_registry, detect_wa_dir, disable_private_cfg, enable_private_cfg,
-    import_registry_to_wa_ini, spawn_wa_ini_writeback_watcher, switch_private_cfg_profile,
-    write_hkcu_load_wormkit,
+    detect_wa_dir, disable_private_cfg, enable_private_cfg, enforce_wormbench_dx9_shader,
+    import_registry_to_wa_ini, switch_private_cfg_profile, write_hkcu_load_wormkit,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -42,19 +41,21 @@ use wk_common::schemas::find_schema;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     CreateFontIndirectW, CreateSolidBrush, DeleteObject, GetDC, GetDeviceCaps, GetStockObject,
-    RedrawWindow, ReleaseDC, SetBkColor, SetTextColor, COLOR_BTNFACE, DEFAULT_GUI_FONT, HBRUSH,
-    HDC, HFONT, LOGFONTW, LOGPIXELSY, RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, RDW_UPDATENOW,
+    InvalidateRect, RedrawWindow, ReleaseDC, SetBkColor, SetTextColor, COLOR_BTNFACE,
+    DEFAULT_GUI_FONT, HBRUSH, HDC, HFONT, LOGFONTW, LOGPIXELSY, RDW_ALLCHILDREN, RDW_ERASE,
+    RDW_INVALIDATE, RDW_UPDATENOW,
 };
 use windows_sys::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_APARTMENTTHREADED};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::{
     InitCommonControlsEx, ICC_LISTVIEW_CLASSES, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX,
     LVCF_FMT, LVCF_SUBITEM, LVCF_TEXT, LVCF_WIDTH, LVCFMT_LEFT, LVCOLUMNW, LVIF_STATE, LVIF_TEXT,
-    LVIS_FOCUSED, LVIS_SELECTED, LVITEMW, LVM_DELETEALLITEMS, LVM_GETITEMSTATE, LVM_GETNEXTITEM,
-    LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEMSTATE,
-    LVM_SETITEMTEXTW, LVNI_SELECTED, LVN_ITEMCHANGED, LVS_EX_CHECKBOXES, LVS_EX_FULLROWSELECT,
-    LVS_EX_GRIDLINES, LVS_REPORT, LVS_SHOWSELALWAYS, LVS_SINGLESEL, NMHDR, NMLISTVIEW, NM_DBLCLK,
-    SB_SETTEXTW, STATUSCLASSNAMEW, WC_LISTVIEWW,
+    LVIS_FOCUSED, LVIS_SELECTED, LVITEMW, LVM_DELETEALLITEMS, LVM_ENSUREVISIBLE, LVM_GETITEMSTATE,
+    LVM_GETNEXTITEM, LVM_GETTOPINDEX, LVM_INSERTCOLUMNW, LVM_INSERTITEMW,
+    LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEMSTATE, LVM_SETITEMTEXTW, LVNI_SELECTED,
+    LVN_ITEMCHANGED, LVS_EX_CHECKBOXES, LVS_EX_FULLROWSELECT, LVS_EX_GRIDLINES, LVS_REPORT,
+    LVS_SHOWSELALWAYS, LVS_SINGLESEL, NMHDR, NMLISTVIEW, NM_DBLCLK, SB_SETTEXTW, STATUSCLASSNAMEW,
+    WC_LISTVIEWW,
 };
 use windows_sys::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
@@ -70,13 +71,13 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     MessageBoxW, MoveWindow, PostMessageW, PostQuitMessage, RegisterClassW, SendMessageW,
     SetForegroundWindow, SetWindowTextW, ShowWindow, SystemParametersInfoW, TranslateMessage,
     BM_GETCHECK, BM_SETCHECK, CBN_SELCHANGE, CB_ADDSTRING, CB_GETCURSEL, CB_RESETCONTENT,
-    CB_SETCURSEL, HICON, ICON_BIG, ICON_SMALL, IDC_ARROW, IDYES, IMAGE_ICON, LR_DEFAULTSIZE,
-    LR_SHARED, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONQUESTION, MB_ICONWARNING, MB_OK, MB_YESNO, MSG,
-    NONCLIENTMETRICSW, SM_CXSMICON, SM_CYSMICON, SPI_GETNONCLIENTMETRICS, SW_SHOW, WM_APP,
-    WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLORSTATIC, WM_DESTROY, WM_NOTIFY, WM_SETFONT,
-    WM_SETICON, WM_SIZE, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN,
-    WS_CLIPSIBLINGS, WS_EX_CLIENTEDGE, WS_OVERLAPPEDWINDOW, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
-    WS_VSCROLL,
+    CB_SETCURSEL, HICON, ICON_BIG, ICON_SMALL, IDC_ARROW, IDNO, IDYES, IMAGE_ICON, LR_DEFAULTSIZE,
+    LR_SHARED, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONQUESTION, MB_ICONWARNING, MB_OK, MB_YESNO,
+    MB_YESNOCANCEL, MSG, NONCLIENTMETRICSW, SM_CXSMICON, SM_CYSMICON, SPI_GETNONCLIENTMETRICS,
+    SW_SHOW, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLORSTATIC,
+    WM_DESTROY, WM_NOTIFY, WM_SETFONT, WM_SETICON, WM_SETREDRAW, WM_SIZE, WNDCLASSW, WS_BORDER,
+    WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_CLIENTEDGE, WS_OVERLAPPEDWINDOW,
+    WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 const BS_PUSHBUTTON: u32 = windows_sys::Win32::UI::WindowsAndMessaging::BS_PUSHBUTTON as u32;
@@ -780,6 +781,8 @@ impl SimpleState {
         set_text(ui.h_lbl_banner, &banner_text);
 
         SIMPLE_SUPPRESS_LV.store(true, Ordering::SeqCst);
+        let scroll = lv_capture_scroll(ui.h_lv_mods);
+        SendMessageW(ui.h_lv_mods, WM_SETREDRAW, 0, 0);
         SendMessageW(ui.h_lv_mods, LVM_DELETEALLITEMS, 0, 0);
         let mut real_order = 0usize;
         for (i, row) in self.modules.iter().enumerate() {
@@ -862,6 +865,9 @@ impl SimpleState {
                 enabled,
             );
         }
+        lv_restore_scroll(ui.h_lv_mods, scroll, self.modules.len() as i32);
+        SendMessageW(ui.h_lv_mods, WM_SETREDRAW, 1, 0);
+        InvalidateRect(ui.h_lv_mods, ptr::null(), 1);
         SIMPLE_SUPPRESS_LV.store(false, Ordering::SeqCst);
         self.update_selection_buttons(ui);
 
@@ -1190,16 +1196,6 @@ impl SimpleState {
             };
         }
 
-        if self.cfg.private_cfg_enabled {
-            if let Err(e) = apply_wa_ini_to_registry(&self.wa_dir) {
-                return SimpleModal::Message {
-                    title: "wkExPrivateCfg Error".into(),
-                    body: format!("Failed to apply WA.ini to Registry:\n{}", e),
-                    flags: MB_OK | MB_ICONERROR,
-                };
-            }
-        }
-
         if !self.cfg.wormkit_enabled {
             let _ = write_hkcu_load_wormkit(false);
             let _ = ensure_wa_ini_load_wormkit(&self.wa_dir, false);
@@ -1207,13 +1203,6 @@ impl SimpleState {
             let args = append_nowk_arg(&self.cfg.current_profile().extra_args);
             return match launch_wa_standard(&self.wa_dir, &args) {
                 Ok(pid) => {
-                    if self.cfg.private_cfg_enabled {
-                        spawn_wa_ini_writeback_watcher(
-                            pid,
-                            self.wa_dir.clone(),
-                            self.cfg.active_profile.clone(),
-                        );
-                    }
                     set_status(
                         ui,
                         &format!("Worms Armageddon launched with WormKit OFF (/nowk, PID {})", pid),
@@ -1267,6 +1256,20 @@ impl SimpleState {
             .map(|m| m.disc.name.clone())
             .collect();
         let has_custom_order = self.cfg.is_custom_load_order(&enabled_names);
+        if self.cfg.enforce_wormbench_dx9_shader
+            && enabled_names
+                .iter()
+                .any(|n| n.eq_ignore_ascii_case("wkLua.dll"))
+        {
+            enforce_wormbench_dx9_shader(
+                &self.wa_dir,
+                self.cfg.private_cfg_enabled,
+                &self.cfg.active_profile,
+            );
+        }
+        if self.cfg.private_cfg_enabled {
+            let _ = crate::embedded::deploy_private_cfg_dll(&self.wa_dir);
+        }
         let order_arg = if has_custom_order {
             Some(enabled_names.as_slice())
         } else {
@@ -1301,13 +1304,6 @@ impl SimpleState {
 
         match res {
             Ok(pid) => {
-                if self.cfg.private_cfg_enabled {
-                    spawn_wa_ini_writeback_watcher(
-                        pid,
-                        self.wa_dir.clone(),
-                        self.cfg.active_profile.clone(),
-                    );
-                }
                 if has_custom_order {
                     set_status(
                         ui,
@@ -1354,6 +1350,8 @@ struct SimpleCfgDlg {
     doc: IniDocument,
     is_ini: bool,
     dirty: bool,
+    disk_snapshot: Option<Vec<u8>>,
+    external_prompted_snapshot: Option<Option<Vec<u8>>>,
     h_combo_file: HWND,
     h_lbl_hint: HWND,
     h_lv_ini: HWND,
@@ -1363,6 +1361,38 @@ struct SimpleCfgDlg {
     h_btn_apply: HWND,
     h_btn_save: HWND,
     h_lbl_status: HWND,
+}
+
+struct LvScrollState {
+    top_index: i32,
+    selected: Option<i32>,
+}
+
+unsafe fn lv_capture_scroll(lv: HWND) -> LvScrollState {
+    let top_index = (SendMessageW(lv, LVM_GETTOPINDEX, 0, 0) as i32).max(0);
+    let sel = SendMessageW(lv, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as LPARAM) as i32;
+    LvScrollState {
+        top_index,
+        selected: if sel >= 0 { Some(sel) } else { None },
+    }
+}
+
+unsafe fn lv_restore_scroll(lv: HWND, state: LvScrollState, new_count: i32) {
+    if new_count <= 0 {
+        return;
+    }
+    if let Some(sel) = state.selected {
+        lv_select_row(lv, sel.min(new_count - 1));
+    }
+    let target_top = state.top_index.min(new_count - 1);
+    if target_top > 0 {
+        SendMessageW(lv, LVM_ENSUREVISIBLE, (new_count - 1) as WPARAM, 0);
+        SendMessageW(lv, LVM_ENSUREVISIBLE, target_top as WPARAM, 0);
+    }
+}
+
+fn read_disk_snapshot(path: &Path) -> Option<Vec<u8>> {
+    std::fs::read(path).ok()
 }
 
 thread_local! {
@@ -1399,14 +1429,22 @@ impl SimpleCfgDlg {
     }
 
     unsafe fn load_active_file(&mut self) {
+        self.load_active_file_ex(false);
+    }
+
+    unsafe fn load_active_file_ex(&mut self, preserve_scroll: bool) {
         let Some(path) = self.files.get(self.active_idx).cloned() else {
             return;
         };
         self.dirty = false;
+        self.disk_snapshot = read_disk_snapshot(&path);
+        self.external_prompted_snapshot = None;
         self.is_ini = is_ini_like(&path);
-        set_text(self.h_edit_sec, "");
-        set_text(self.h_edit_key, "");
-        set_text(self.h_edit_val, "");
+        if !preserve_scroll {
+            set_text(self.h_edit_sec, "");
+            set_text(self.h_edit_key, "");
+            set_text(self.h_edit_val, "");
+        }
 
         if self.is_ini {
             self.doc = if path.is_file() {
@@ -1432,7 +1470,7 @@ impl SimpleCfgDlg {
             EnableWindow(self.h_edit_val, 1);
             EnableWindow(self.h_btn_apply, 1);
             EnableWindow(self.h_btn_save, 1);
-            self.refresh_lv();
+            self.refresh_lv(preserve_scroll);
             let disp = path
                 .file_name()
                 .and_then(|s| s.to_str())
@@ -1461,10 +1499,52 @@ impl SimpleCfgDlg {
         }
     }
 
-    unsafe fn refresh_lv(&self) {
+    unsafe fn save_active_file_now(&mut self) -> Option<String> {
+        if !self.is_ini {
+            return None;
+        }
+        let Some(path) = self.files.get(self.active_idx).cloned() else {
+            return None;
+        };
+        match self.doc.save(&path) {
+            Ok(()) => {
+                self.disk_snapshot = read_disk_snapshot(&path);
+                self.dirty = false;
+                self.external_prompted_snapshot = None;
+                if is_builtin_private_cfg(&self.dll_name) {
+                    let _ = save_wa_ini_to_profile(&self.wa_dir, &self.active_profile);
+                }
+                S_CFG_SAVED.set(true);
+                self.populate_file_combo();
+                let disp = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("config");
+                set_text(self.h_lbl_status, &format!("Saved {}!", disp));
+                None
+            }
+            Err(e) => Some(e.to_string()),
+        }
+    }
+
+    unsafe fn sync_private_cfg_after_reload(&self) -> Option<String> {
+        if is_builtin_private_cfg(&self.dll_name) {
+            let _ = save_wa_ini_to_profile(&self.wa_dir, &self.active_profile);
+        }
+        None
+    }
+
+    unsafe fn refresh_lv(&self, preserve_scroll: bool) {
+        let scroll = if preserve_scroll {
+            Some(lv_capture_scroll(self.h_lv_ini))
+        } else {
+            None
+        };
+        SendMessageW(self.h_lv_ini, WM_SETREDRAW, 0, 0);
         SendMessageW(self.h_lv_ini, LVM_DELETEALLITEMS, 0, 0);
         let schema = find_schema(&self.dll_name);
-        for (i, (sec, key, val)) in self.doc.entries().iter().enumerate() {
+        let entries = self.doc.entries();
+        for (i, (sec, key, val)) in entries.iter().enumerate() {
             let desc = schema
                 .and_then(|s| {
                     s.keys.iter().find(|k| {
@@ -1475,6 +1555,11 @@ impl SimpleCfgDlg {
                 .unwrap_or("");
             lv_add_row_plain(self.h_lv_ini, i as i32, &[sec, key, val, desc]);
         }
+        if let Some(s) = scroll {
+            lv_restore_scroll(self.h_lv_ini, s, entries.len() as i32);
+        }
+        SendMessageW(self.h_lv_ini, WM_SETREDRAW, 1, 0);
+        InvalidateRect(self.h_lv_ini, ptr::null(), 1);
     }
 }
 
@@ -1529,11 +1614,13 @@ unsafe extern "system" fn cfg_dlg_wndproc(
                 }
                 SCFG_BTN_NOTEPAD => {
                     let target = S_CFG_DLG.with(|cell| {
-                        cell.try_borrow().ok().and_then(|b| {
-                            b.as_ref().and_then(|d| {
+                        cell.try_borrow_mut().ok().and_then(|mut b| {
+                            b.as_mut().and_then(|d| {
                                 let p = d.files.get(d.active_idx)?.clone();
-                                if d.is_ini && !p.is_file() {
-                                    let _ = d.doc.save(&p);
+                                if d.is_ini && !p.is_file() && d.doc.save(&p).is_ok() {
+                                    d.disk_snapshot = read_disk_snapshot(&p);
+                                    d.dirty = false;
+                                    d.external_prompted_snapshot = None;
                                     S_CFG_SAVED.set(true);
                                 }
                                 Some(p)
@@ -1571,7 +1658,7 @@ unsafe extern "system" fn cfg_dlg_wndproc(
                                 }
                                 d.doc.set(&sec, &key, &val);
                                 d.dirty = true;
-                                d.refresh_lv();
+                                d.refresh_lv(true);
                                 set_text(
                                     d.h_lbl_status,
                                     "Updated - click Save to write changes to disk.",
@@ -1595,18 +1682,13 @@ unsafe extern "system" fn cfg_dlg_wndproc(
                                 (
                                     d.wa_dir.clone(),
                                     d.active_profile.clone(),
-                                    d.private_cfg_enabled,
                                     d.wa_dir.join("WA.ini").is_file(),
                                 )
                             })
                         })
                     });
-                    if let Some((wa_dir, prof, was_on, exists)) = info {
-                        let prompt = if was_on {
-                            "WA.ini already exists. Overwrite it with your original backed-up Worms Armageddon Registry settings?"
-                        } else {
-                            "WA.ini already exists. Overwrite it with your Worms Armageddon Registry settings?"
-                        };
+                    if let Some((wa_dir, prof, exists)) = info {
+                        let prompt = "WA.ini already exists. Overwrite it with your Worms Armageddon Registry settings?";
                         let ok = if exists {
                             show_msg(hwnd, "Overwrite WA.ini?", prompt, MB_YESNO | MB_ICONQUESTION)
                                 == IDYES
@@ -1614,7 +1696,7 @@ unsafe extern "system" fn cfg_dlg_wndproc(
                             true
                         };
                         if ok {
-                            match import_registry_to_wa_ini(&wa_dir, &prof, was_on) {
+                            match import_registry_to_wa_ini(&wa_dir, &prof) {
                                 Ok(msg) => {
                                     S_CFG_SAVED.set(true);
                                     S_CFG_IMPORTED.set(true);
@@ -1637,56 +1719,180 @@ unsafe extern "system" fn cfg_dlg_wndproc(
                     }
                 }
                 SCFG_BTN_SAVE => {
-                    let err = S_CFG_DLG.with(|cell| {
+                    let conflict_disp = S_CFG_DLG.with(|cell| {
                         if let Ok(mut b) = cell.try_borrow_mut() {
                             if let Some(d) = b.as_mut() {
                                 if !d.is_ini {
                                     return None;
                                 }
                                 if let Some(path) = d.files.get(d.active_idx).cloned() {
-                                    match d.doc.save(&path) {
-                                        Ok(()) => {
-                                            if is_builtin_private_cfg(&d.dll_name) {
-                                                let _ = save_wa_ini_to_profile(
-                                                    &d.wa_dir,
-                                                    &d.active_profile,
-                                                );
-                                                if d.private_cfg_enabled {
-                                                    if let Err(e) =
-                                                        apply_wa_ini_to_registry(&d.wa_dir)
-                                                    {
-                                                        return Some(format!(
-                                                            "Saved WA.ini, but failed to apply to Registry:\n{}",
-                                                            e
-                                                        ));
-                                                    }
-                                                }
-                                            }
-                                            d.dirty = false;
-                                            S_CFG_SAVED.set(true);
-                                            d.populate_file_combo();
-                                            let disp = path
-                                                .file_name()
-                                                .and_then(|s| s.to_str())
-                                                .unwrap_or("config");
-                                            set_text(d.h_lbl_status, &format!("Saved {}!", disp));
-                                            return None;
-                                        }
-                                        Err(e) => return Some(e.to_string()),
+                                    let current_disk = read_disk_snapshot(&path);
+                                    if current_disk != d.disk_snapshot {
+                                        d.external_prompted_snapshot = Some(current_disk);
+                                        let disp = path
+                                            .file_name()
+                                            .and_then(|s| s.to_str())
+                                            .unwrap_or("config file")
+                                            .to_string();
+                                        return Some(disp);
                                     }
                                 }
                             }
                         }
                         None
                     });
-                    if let Some(e) = err {
-                        show_msg(hwnd, "Save Failed", &e, MB_OK | MB_ICONERROR);
+                    if let Some(disp) = conflict_disp {
+                        let body = format!(
+                            "{} was modified externally on disk since it was loaded.\n\nYes = Keep your editor changes (overwrite disk)\nNo = Reload from disk (discard editor changes)\nCancel = Keep editing without saving",
+                            disp
+                        );
+                        let ans = show_msg(
+                            hwnd,
+                            "File Changed on Disk",
+                            &body,
+                            MB_YESNOCANCEL | MB_ICONWARNING,
+                        );
+                        if ans == IDYES {
+                            let err = S_CFG_DLG.with(|cell| {
+                                cell.try_borrow_mut()
+                                    .ok()
+                                    .and_then(|mut b| b.as_mut().and_then(|d| d.save_active_file_now()))
+                            });
+                            if let Some(e) = err {
+                                show_msg(hwnd, "Save Failed", &e, MB_OK | MB_ICONERROR);
+                            }
+                        } else if ans == IDNO {
+                            let err = S_CFG_DLG.with(|cell| {
+                                if let Ok(mut b) = cell.try_borrow_mut() {
+                                    if let Some(d) = b.as_mut() {
+                                        d.load_active_file_ex(true);
+                                        let err = d.sync_private_cfg_after_reload();
+                                        set_text(
+                                            d.h_lbl_status,
+                                            &format!("Reloaded {} from disk.", disp),
+                                        );
+                                        return err;
+                                    }
+                                }
+                                None
+                            });
+                            if let Some(e) = err {
+                                show_msg(hwnd, "wkExPrivateCfg Error", &e, MB_OK | MB_ICONERROR);
+                            }
+                        }
+                    } else {
+                        let err = S_CFG_DLG.with(|cell| {
+                            cell.try_borrow_mut()
+                                .ok()
+                                .and_then(|mut b| b.as_mut().and_then(|d| d.save_active_file_now()))
+                        });
+                        if let Some(e) = err {
+                            show_msg(hwnd, "Save Failed", &e, MB_OK | MB_ICONERROR);
+                        }
                     }
                 }
                 SCFG_BTN_CLOSE => {
                     PostMessageW(hwnd, WM_CLOSE, 0, 0);
                 }
                 _ => {}
+            }
+            0
+        }
+
+        WM_ACTIVATE => {
+            if (wp & 0xFFFF) as u32 != WA_INACTIVE {
+                enum FocusAction {
+                    None,
+                    AutoReloadErr(String),
+                    PromptConflict(String),
+                }
+                let action = S_CFG_DLG.with(|cell| {
+                    let Ok(mut b) = cell.try_borrow_mut() else {
+                        return FocusAction::None;
+                    };
+                    let Some(d) = b.as_mut() else {
+                        return FocusAction::None;
+                    };
+                    if !d.is_ini {
+                        return FocusAction::None;
+                    }
+                    let Some(path) = d.files.get(d.active_idx).cloned() else {
+                        return FocusAction::None;
+                    };
+                    let current_disk = read_disk_snapshot(&path);
+                    if current_disk == d.disk_snapshot
+                        || d.external_prompted_snapshot.as_ref() == Some(&current_disk)
+                    {
+                        return FocusAction::None;
+                    }
+                    d.external_prompted_snapshot = Some(current_disk);
+                    let disp = path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("config file")
+                        .to_string();
+                    if !d.dirty {
+                        d.load_active_file_ex(true);
+                        let err = d.sync_private_cfg_after_reload();
+                        set_text(
+                            d.h_lbl_status,
+                            &format!("Reloaded {} from disk (modified externally).", disp),
+                        );
+                        if let Some(e) = err {
+                            FocusAction::AutoReloadErr(e)
+                        } else {
+                            FocusAction::None
+                        }
+                    } else {
+                        FocusAction::PromptConflict(disp)
+                    }
+                });
+                match action {
+                    FocusAction::None => {}
+                    FocusAction::AutoReloadErr(e) => {
+                        show_msg(hwnd, "wkExPrivateCfg Error", &e, MB_OK | MB_ICONERROR);
+                    }
+                    FocusAction::PromptConflict(disp) => {
+                        let body = format!(
+                            "{} was modified externally on disk, and you have unsaved edits in the editor.\n\nYes = Keep your editor changes (overwrite disk now)\nNo = Reload from disk (discard editor changes)\nCancel = Decide later",
+                            disp
+                        );
+                        let ans = show_msg(
+                            hwnd,
+                            "File Changed on Disk",
+                            &body,
+                            MB_YESNOCANCEL | MB_ICONWARNING,
+                        );
+                        if ans == IDYES {
+                            let err = S_CFG_DLG.with(|cell| {
+                                cell.try_borrow_mut()
+                                    .ok()
+                                    .and_then(|mut b| b.as_mut().and_then(|d| d.save_active_file_now()))
+                            });
+                            if let Some(e) = err {
+                                show_msg(hwnd, "Save Failed", &e, MB_OK | MB_ICONERROR);
+                            }
+                        } else if ans == IDNO {
+                            let err = S_CFG_DLG.with(|cell| {
+                                if let Ok(mut b) = cell.try_borrow_mut() {
+                                    if let Some(d) = b.as_mut() {
+                                        d.load_active_file_ex(true);
+                                        let err = d.sync_private_cfg_after_reload();
+                                        set_text(
+                                            d.h_lbl_status,
+                                            &format!("Reloaded {} from disk.", disp),
+                                        );
+                                        return err;
+                                    }
+                                }
+                                None
+                            });
+                            if let Some(e) = err {
+                                show_msg(hwnd, "wkExPrivateCfg Error", &e, MB_OK | MB_ICONERROR);
+                            }
+                        }
+                    }
+                }
             }
             0
         }
@@ -1971,6 +2177,8 @@ unsafe fn open_module_config_modal(
         doc: IniDocument::new(),
         is_ini: true,
         dirty: false,
+        disk_snapshot: None,
+        external_prompted_snapshot: None,
         h_combo_file,
         h_lbl_hint,
         h_lv_ini,

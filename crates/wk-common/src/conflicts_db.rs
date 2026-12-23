@@ -180,7 +180,7 @@ pub static VERSION_RULES: &[ModuleVersionRule] = &[
         min_wa: None,
         max_wa: Some(V3_7_0_0),
         integrated_in_38: false,
-        reason: "wkPrivateCfg hooks Win32 Registry APIs (3.6.31.0 / 3.7.0.0); use built-in wkExPrivateCfg instead to avoid DLL injection conflicts.",
+        reason: "Legacy wkPrivateCfg targets WA 3.6.31.0 / 3.7.0.0; use built-in wkExPrivateCfg.dll instead.",
         suggest_disable: true,
     },
     ModuleVersionRule {
@@ -507,6 +507,13 @@ pub fn builtin_rules() -> Vec<KnownConflictRule> {
             severity: KnownSeverity::Conflict,
             reason: "wkHostingBuddyController clashes with WormBench's frontend/lobby hooks and causes online desyncs.".into(),
             suggest_disable: Some("wkHostingBuddyController.dll".into()),
+        },
+        KnownConflictRule {
+            module_a: "wkPrivateCfg.dll".into(),
+            module_b: "wkExPrivateCfg.dll".into(),
+            severity: KnownSeverity::Conflict,
+            reason: "Both wkPrivateCfg.dll and wkExPrivateCfg.dll virtualize WA's Registry keys to WA.ini; disable legacy wkPrivateCfg.dll.".into(),
+            suggest_disable: Some("wkPrivateCfg.dll".into()),
         },
         // --- WormBench cautions ---
         KnownConflictRule {

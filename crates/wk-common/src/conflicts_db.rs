@@ -96,6 +96,22 @@ pub static VERSION_RULES: &[ModuleVersionRule] = &[
         suggest_disable: true,
     },
     ModuleVersionRule {
+        dll_name: "wkPx.dll",
+        min_wa: None,
+        max_wa: Some(V3_6_31_0),
+        integrated_in_38: false,
+        reason: "Project X (wkPx.dll) only supports WA 3.6.31.0 and will not run on newer WA versions.",
+        suggest_disable: true,
+    },
+    ModuleVersionRule {
+        dll_name: "wkUnlimiter.dll",
+        min_wa: None,
+        max_wa: Some(V3_8_0_0),
+        integrated_in_38: false,
+        reason: "wkUnlimiter only supports WA 3.6.31.0, 3.7.2.1, and 3.8.0.0 CD (pops a modal warning and skips patching on WA 3.8.1+).",
+        suggest_disable: true,
+    },
+    ModuleVersionRule {
         dll_name: "wkPXColorPwnage.dll",
         min_wa: None,
         max_wa: Some(V3_6_31_0),
@@ -164,7 +180,7 @@ pub static VERSION_RULES: &[ModuleVersionRule] = &[
         min_wa: None,
         max_wa: Some(V3_7_0_0),
         integrated_in_38: false,
-        reason: "PrivateCfg only supports up to WA 3.7.0.0; modern WA natively uses portable WA.ini.",
+        reason: "wkPrivateCfg hooks Win32 Registry APIs (3.6.31.0 / 3.7.0.0); use built-in wkExPrivateCfg instead to avoid DLL injection conflicts.",
         suggest_disable: true,
     },
     ModuleVersionRule {
@@ -344,6 +360,62 @@ pub static VERSION_RULES: &[ModuleVersionRule] = &[
         reason: "wkTTS requires WA 3.8.x.",
         suggest_disable: true,
     },
+    ModuleVersionRule {
+        dll_name: "wkRealTime.dll",
+        min_wa: Some(V3_8_0_0),
+        max_wa: None,
+        integrated_in_38: false,
+        reason: "wkRealTime requires WA 3.8.x.",
+        suggest_disable: true,
+    },
+    ModuleVersionRule {
+        dll_name: "wkTerrain.dll",
+        min_wa: Some(V3_8_0_0),
+        max_wa: None,
+        integrated_in_38: false,
+        reason: "wkTerrain requires WA 3.8.x (superseded by wkTerrainSync.dll).",
+        suggest_disable: true,
+    },
+    ModuleVersionRule {
+        dll_name: "wkRemapKeys.dll",
+        min_wa: Some(V3_7_0_0),
+        max_wa: None,
+        integrated_in_38: false,
+        reason: "wkRemapKeys requires WA 3.7+.",
+        suggest_disable: true,
+    },
+    ModuleVersionRule {
+        dll_name: "wkSuperFrontend.dll",
+        min_wa: Some(V3_7_0_0),
+        max_wa: None,
+        integrated_in_38: false,
+        reason: "SuperFrontendHD requires WA 3.7+.",
+        suggest_disable: true,
+    },
+    ModuleVersionRule {
+        dll_name: "wkSuperFrontendHD.dll",
+        min_wa: Some(V3_7_0_0),
+        max_wa: None,
+        integrated_in_38: false,
+        reason: "SuperFrontendHD requires WA 3.7+.",
+        suggest_disable: true,
+    },
+    ModuleVersionRule {
+        dll_name: "wkWormNAT2.dll",
+        min_wa: Some(V3_6_28_0),
+        max_wa: None,
+        integrated_in_38: false,
+        reason: "WormNAT2 requires WA 3.6.28.0+.",
+        suggest_disable: true,
+    },
+    ModuleVersionRule {
+        dll_name: "wkFKeyRearrange.dll",
+        min_wa: None,
+        max_wa: Some(V3_8_1_0),
+        integrated_in_38: false,
+        reason: "wkFKeyRearrange supports up to WA 3.8.1.",
+        suggest_disable: true,
+    },
 ];
 
 pub fn check_module_version(
@@ -380,6 +452,15 @@ pub fn check_module_version(
         }
     }
     None
+}
+
+/// Returns true if `dll_name` is known to be version-incompatible with `wa_ver`
+/// (so probes can skip loading it and avoid crashes or modal DllMain popups).
+pub fn is_version_incompatible(dll_name: &str, wa_ver: Option<WaVersion>) -> bool {
+    matches!(
+        check_module_version(dll_name, wa_ver),
+        Some((KnownSeverity::Conflict, _, _))
+    )
 }
 
 pub fn builtin_rules() -> Vec<KnownConflictRule> {

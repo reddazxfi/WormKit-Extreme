@@ -934,7 +934,7 @@ fn ensure_safety_timer_spawned() {
                             let el = st.elapsed_ms();
                             st.send_event(&ProbeEvent::Status {
                                 message: format!(
-                                    "In-game replay running ({:.0}s / {:.0}s) — {} module(s), {} patched byte(s) tracked...",
+                                    "In-game replay running ({:.0}s / {:.0}s) - {} module(s), {} patched byte(s) tracked...",
                                     waited as f64 / 1000.0,
                                     max_wait_ms as f64 / 1000.0,
                                     mods,

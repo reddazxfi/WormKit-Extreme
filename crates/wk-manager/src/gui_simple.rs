@@ -11,10 +11,14 @@
 #![allow(non_snake_case)]
 
 use crate::probe_runner::{
-    find_sample_replay, launch_wa_standard, launch_wa_with_monitor, run_full_diagnosis,
-    run_replay_probe,
+    append_nowk_arg, find_sample_replay, launch_wa_standard, launch_wa_with_monitor,
+    run_full_diagnosis, run_replay_probe,
 };
-use crate::registry::{detect_wa_dir, write_hkcu_load_wormkit};
+use crate::registry::{
+    apply_wa_ini_to_registry, detect_wa_dir, disable_private_cfg, enable_private_cfg,
+    import_registry_to_wa_ini, spawn_wa_ini_writeback_watcher, switch_private_cfg_profile,
+    write_hkcu_load_wormkit,
+};
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
@@ -23,11 +27,11 @@ use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
-use wk_common::analyzer::{analyze_with_version, AnalysisResult, ConflictSeverity};
+use wk_common::analyzer::{analyze_with_version, append_wormkitds_finding, AnalysisResult, ConflictSeverity};
 use wk_common::cache::{compute_fingerprint, load_cached, save_cached};
 use wk_common::conflicts_db::{is_verified_wormbench_safe, load_rules};
 use wk_common::ini::{ensure_wa_ini_load_wormkit, IniDocument};
-use wk_common::pe_scan::{detect_wa_version, discover_module_configs, inspect_pe_file, PeStaticInfo};
+use wk_common::pe_scan::{detect_wa_version, detect_wormkitds, discover_module_configs, inspect_pe_file, PeStaticInfo};
 use wk_common::profiles::{
     apply_staging_on_disk, discover_wk_modules, DiscoveredModule, LaunchBackend, ManagerConfig,
     UiMode,
@@ -65,17 +69,19 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, GetWindowTextLengthW, GetWindowTextW, IsWindow, LoadCursorW, LoadImageW,
     MessageBoxW, MoveWindow, PostMessageW, PostQuitMessage, RegisterClassW, SendMessageW,
     SetForegroundWindow, SetWindowTextW, ShowWindow, SystemParametersInfoW, TranslateMessage,
-    CBN_SELCHANGE, CB_ADDSTRING, CB_GETCURSEL, CB_RESETCONTENT, CB_SETCURSEL, HICON, ICON_BIG,
-    ICON_SMALL, IDC_ARROW, IDYES, IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED, MB_ICONERROR,
-    MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_YESNO, MSG, NONCLIENTMETRICSW, SM_CXSMICON,
-    SM_CYSMICON, SPI_GETNONCLIENTMETRICS, SW_SHOW, WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE,
-    WM_CTLCOLORSTATIC, WM_DESTROY, WM_NOTIFY, WM_SETFONT, WM_SETICON, WM_SIZE, WNDCLASSW,
-    WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_CLIENTEDGE,
-    WS_OVERLAPPEDWINDOW, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    BM_GETCHECK, BM_SETCHECK, CBN_SELCHANGE, CB_ADDSTRING, CB_GETCURSEL, CB_RESETCONTENT,
+    CB_SETCURSEL, HICON, ICON_BIG, ICON_SMALL, IDC_ARROW, IDYES, IMAGE_ICON, LR_DEFAULTSIZE,
+    LR_SHARED, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONQUESTION, MB_ICONWARNING, MB_OK, MB_YESNO, MSG,
+    NONCLIENTMETRICSW, SM_CXSMICON, SM_CYSMICON, SPI_GETNONCLIENTMETRICS, SW_SHOW, WM_APP,
+    WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLORSTATIC, WM_DESTROY, WM_NOTIFY, WM_SETFONT,
+    WM_SETICON, WM_SIZE, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN,
+    WS_CLIPSIBLINGS, WS_EX_CLIENTEDGE, WS_OVERLAPPEDWINDOW, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    WS_VSCROLL,
 };
 
 const BS_PUSHBUTTON: u32 = windows_sys::Win32::UI::WindowsAndMessaging::BS_PUSHBUTTON as u32;
 const BS_DEFPUSHBUTTON: u32 = windows_sys::Win32::UI::WindowsAndMessaging::BS_DEFPUSHBUTTON as u32;
+const BS_AUTOCHECKBOX: u32 = windows_sys::Win32::UI::WindowsAndMessaging::BS_AUTOCHECKBOX as u32;
 const CBS_DROPDOWNLIST: u32 = windows_sys::Win32::UI::WindowsAndMessaging::CBS_DROPDOWNLIST as u32;
 const ES_AUTOHSCROLL: u32 = windows_sys::Win32::UI::WindowsAndMessaging::ES_AUTOHSCROLL as u32;
 const SS_CENTERIMAGE: u32 = 0x0000_0200;
@@ -97,6 +103,9 @@ pub const SID_BTN_MOVE_UP: isize = 710;
 pub const SID_BTN_MOVE_DOWN: isize = 711;
 pub const SID_BTN_RESET_ORDER: isize = 712;
 const SID_LBL_ORDER: isize = 713;
+pub const SID_CHK_WORMKIT: isize = 714;
+pub const SID_CHK_PRIVATE_CFG: isize = 715;
+pub const SID_BTN_IMPORT_REG: isize = 716;
 
 /// Result returned when the Simple GUI closes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -134,6 +143,9 @@ struct SimpleUi {
     h_btn_up: HWND,
     h_btn_down: HWND,
     h_btn_reset_order: HWND,
+    h_chk_wormkit: HWND,
+    h_chk_private_cfg: HWND,
+    h_btn_import_reg: HWND,
     h_btn_check: HWND,
     h_btn_replay: HWND,
     h_btn_config: HWND,
@@ -165,6 +177,7 @@ enum SimpleModal {
     BrowseFolder,
     PickReplayFile { initial_dir: PathBuf, default_file: Option<PathBuf> },
     ConfirmPlay { prompt: String },
+    ConfirmImportRegistry,
     ConfigureModule { dll_name: String, configs: Vec<PathBuf> },
 }
 
@@ -559,20 +572,27 @@ impl SimpleUi {
         // Simple Modules Checklist
         let status_h = s(22);
         let order_h = s(24);
+        let pcfg_h = s(24);
         let btn_h = s(34);
         let ly = by + s(56);
-        let lh = (h - ly - order_h - btn_h - status_h - s(32)).max(s(110));
+        let lh = (h - ly - order_h - pcfg_h - btn_h - status_h - s(38)).max(s(96));
         MoveWindow(self.h_lv_mods, pad, ly, w - pad * 2, lh, 0);
 
-        // Load Order row
+        // Load Order row + Enable WormKit toggle aligned above Launch WA
         let oy = ly + lh + s(7);
         MoveWindow(self.h_lbl_order, pad, oy + s(4), s(72), s(18), 0);
         MoveWindow(self.h_btn_up, pad + s(76), oy, s(82), order_h, 0);
         MoveWindow(self.h_btn_down, pad + s(164), oy, s(92), order_h, 0);
         MoveWindow(self.h_btn_reset_order, pad + s(262), oy, s(96), order_h, 0);
+        MoveWindow(self.h_chk_wormkit, w - pad - s(116), oy + s(2), s(116), s(20), 0);
+
+        // Dedicated wkExPrivateCfg row (zero overlap even at minimum width)
+        let py = oy + order_h + s(6);
+        MoveWindow(self.h_chk_private_cfg, pad, py + s(2), s(150), s(20), 0);
+        MoveWindow(self.h_btn_import_reg, pad + s(156), py, s(126), pcfg_h, 0);
 
         // Bottom action buttons
-        let ay = oy + order_h + s(9);
+        let ay = py + pcfg_h + s(8);
         MoveWindow(self.h_btn_check, pad, ay, s(128), btn_h, 0);
         MoveWindow(self.h_btn_replay, pad + s(136), ay, s(136), btn_h, 0);
         MoveWindow(self.h_btn_config, pad + s(280), ay, s(92), btn_h, 0);
@@ -592,6 +612,8 @@ impl SimpleState {
     unsafe fn reload_dir(&mut self, ui: &SimpleUi, dir: PathBuf) {
         self.wa_dir = dir;
         self.cfg = ManagerConfig::load(&self.wa_dir);
+        SendMessageW(ui.h_chk_wormkit, BM_SETCHECK, self.cfg.wormkit_enabled as WPARAM, 0);
+        SendMessageW(ui.h_chk_private_cfg, BM_SETCHECK, self.cfg.private_cfg_enabled as WPARAM, 0);
         self.populate_profiles(ui);
         self.rescan(ui);
     }
@@ -668,11 +690,12 @@ impl SimpleState {
                 }
             }
         }
+        let wa_ver = detect_wa_version(&self.wa_dir);
         if !from_cache {
             let rules = load_rules(&self.wa_dir);
-            let wa_ver = detect_wa_version(&self.wa_dir);
             self.analysis = analyze_with_version(&enabled_names, wa_ver, &rules, None, &[]);
         }
+        append_wormkitds_finding(&mut self.analysis, detect_wormkitds(&self.wa_dir), wa_ver);
 
         self.refresh_module_configs();
         self.refresh_ui(ui, from_cache);
@@ -680,6 +703,12 @@ impl SimpleState {
 
     unsafe fn refresh_ui(&mut self, ui: &SimpleUi, from_cache: bool) {
         let wa_ok = self.wa_dir.join("WA.exe").is_file();
+        let crashes = self
+            .analysis
+            .findings
+            .iter()
+            .filter(|f| f.severity == ConflictSeverity::Crash)
+            .count();
         let hard = self
             .analysis
             .findings
@@ -697,7 +726,15 @@ impl SimpleState {
         let (tone, banner_text) = if !wa_ok {
             (
                 BannerTone::Warning,
-                "  WA.exe not found here — click 'WA Folder...' to pick your Worms Armageddon folder.".to_string(),
+                "  WA.exe not found here - click 'WA Folder...' to pick your Worms Armageddon folder.".to_string(),
+            )
+        } else if crashes > 0 {
+            (
+                BannerTone::Conflict,
+                format!(
+                    "  CRASH DETECTED during test ({}) - disable the crashing module(s) below!",
+                    crashes
+                ),
             )
         } else if hard > 0 {
             (
@@ -707,17 +744,17 @@ impl SimpleState {
         } else if has_probe && warns > 0 {
             (
                 BannerTone::Ok,
-                "  NO CONFLICTS — All enabled modules look compatible and ready to play!".to_string(),
+                "  NO CONFLICTS - All enabled modules look compatible and ready to play!".to_string(),
             )
         } else if has_probe {
             (
                 BannerTone::Ok,
-                "  NO CONFLICTS — All enabled modules checked out clean and ready to play!".to_string(),
+                "  NO CONFLICTS - All enabled modules checked out clean and ready to play!".to_string(),
             )
         } else {
             (
                 BannerTone::Neutral,
-                "  No known conflicts — click 'Check for Conflicts' to test, or hit Launch WA.".to_string(),
+                "  No known conflicts - click 'Check for Conflicts' to test, or hit Launch WA.".to_string(),
             )
         };
 
@@ -745,7 +782,7 @@ impl SimpleState {
                         });
                         if let Some(f) = matching_finding {
                             if f.category == "Incompatible WA Version" {
-                                format!("OUTDATED — {}", f.summary)
+                                format!("OUTDATED: {}", f.summary)
                             } else if let Some(p) = f
                                 .modules
                                 .iter()
@@ -843,6 +880,7 @@ impl SimpleState {
         if self.cfg.launch_backend == LaunchBackend::StandardStaging {
             let _ = apply_staging_on_disk(&self.wa_dir, &self.cfg);
         }
+        let restore_wk_off = self.cfg.auto_fix_load_wormkit && !self.cfg.wormkit_enabled;
         if self.cfg.auto_fix_load_wormkit {
             let _ = write_hkcu_load_wormkit(true);
             let _ = ensure_wa_ini_load_wormkit(&self.wa_dir, true);
@@ -897,6 +935,10 @@ impl SimpleState {
                     }
                 },
             );
+            if restore_wk_off {
+                let _ = write_hkcu_load_wormkit(false);
+                let _ = ensure_wa_ini_load_wormkit(&wa_dir, false);
+            }
             let final_res = res.map(|analysis| {
                 if let Ok(fp) =
                     compute_fingerprint(&wa_dir, &enabled_pairs, cfg.launch_backend, false)
@@ -948,6 +990,7 @@ impl SimpleState {
         if self.cfg.launch_backend == LaunchBackend::StandardStaging {
             let _ = apply_staging_on_disk(&self.wa_dir, &self.cfg);
         }
+        let restore_wk_off = self.cfg.auto_fix_load_wormkit && !self.cfg.wormkit_enabled;
         if self.cfg.auto_fix_load_wormkit {
             let _ = write_hkcu_load_wormkit(true);
             let _ = ensure_wa_ini_load_wormkit(&self.wa_dir, true);
@@ -1003,6 +1046,10 @@ impl SimpleState {
                     }
                 },
             );
+            if restore_wk_off {
+                let _ = write_hkcu_load_wormkit(false);
+                let _ = ensure_wa_ini_load_wormkit(&wa_dir, false);
+            }
             if let Ok(mut s) = SIMPLE_DONE_SLOT.lock() {
                 *s = Some(res);
             }
@@ -1052,7 +1099,7 @@ impl SimpleState {
             set_status(
                 ui,
                 &format!(
-                    "Moved {} to position #{} — Launch WA will load modules in this order.",
+                    "Moved {} to position #{} - Launch WA will load modules in this order.",
                     name,
                     new_idx + 1
                 ),
@@ -1075,6 +1122,44 @@ impl SimpleState {
                 title: "WA.exe Not Found".into(),
                 body: "Click 'WA Folder...' and pick your Worms Armageddon folder first.".into(),
                 flags: MB_OK | MB_ICONWARNING,
+            };
+        }
+
+        if self.cfg.private_cfg_enabled {
+            if let Err(e) = apply_wa_ini_to_registry(&self.wa_dir) {
+                return SimpleModal::Message {
+                    title: "wkExPrivateCfg Error".into(),
+                    body: format!("Failed to apply WA.ini to Registry:\n{}", e),
+                    flags: MB_OK | MB_ICONERROR,
+                };
+            }
+        }
+
+        if !self.cfg.wormkit_enabled {
+            let _ = write_hkcu_load_wormkit(false);
+            let _ = ensure_wa_ini_load_wormkit(&self.wa_dir, false);
+            let _ = self.cfg.save(&self.wa_dir);
+            let args = append_nowk_arg(&self.cfg.current_profile().extra_args);
+            return match launch_wa_standard(&self.wa_dir, &args) {
+                Ok(pid) => {
+                    if self.cfg.private_cfg_enabled {
+                        spawn_wa_ini_writeback_watcher(
+                            pid,
+                            self.wa_dir.clone(),
+                            self.cfg.active_profile.clone(),
+                        );
+                    }
+                    set_status(
+                        ui,
+                        &format!("Worms Armageddon launched with WormKit OFF (/nowk, PID {})", pid),
+                    );
+                    SimpleModal::None
+                }
+                Err(e) => SimpleModal::Message {
+                    title: "Launch Failed".into(),
+                    body: e,
+                    flags: MB_OK | MB_ICONERROR,
+                },
             };
         }
 
@@ -1148,6 +1233,13 @@ impl SimpleState {
 
         match res {
             Ok(pid) => {
+                if self.cfg.private_cfg_enabled {
+                    spawn_wa_ini_writeback_watcher(
+                        pid,
+                        self.wa_dir.clone(),
+                        self.cfg.active_profile.clone(),
+                    );
+                }
                 if has_custom_order {
                     set_status(
                         ui,
@@ -1278,7 +1370,7 @@ impl SimpleCfgDlg {
             } else {
                 set_text(
                     self.h_lbl_status,
-                    &format!("{} does not exist yet — click Save to create it.", disp),
+                    &format!("{} does not exist yet - click Save to create it.", disp),
                 );
             }
         } else {
@@ -1286,7 +1378,7 @@ impl SimpleCfgDlg {
             SendMessageW(self.h_lv_ini, LVM_DELETEALLITEMS, 0, 0);
             set_text(
                 self.h_lbl_hint,
-                "Non-INI config file — click 'Open in Notepad' to edit it safely.",
+                "Non-INI config file - click 'Open in Notepad' to edit it safely.",
             );
             EnableWindow(self.h_edit_sec, 0);
             EnableWindow(self.h_edit_key, 0);
@@ -1410,7 +1502,7 @@ unsafe extern "system" fn cfg_dlg_wndproc(
                                 d.refresh_lv();
                                 set_text(
                                     d.h_lbl_status,
-                                    "Updated — click Save to write changes to disk.",
+                                    "Updated - click Save to write changes to disk.",
                                 );
                             }
                         }
@@ -1788,6 +1880,52 @@ unsafe fn run_simple_modal(ui: &SimpleUi, modal: SimpleModal) {
                 });
             }
         }
+        SimpleModal::ConfirmImportRegistry => {
+            let (exists, was_on) = S_APP.with(|cell| {
+                cell.try_borrow()
+                    .ok()
+                    .and_then(|b| {
+                        b.as_ref().map(|st| {
+                            (
+                                st.wa_dir.join("WA.ini").is_file(),
+                                st.cfg.private_cfg_enabled,
+                            )
+                        })
+                    })
+                    .unwrap_or((false, false))
+            });
+            let prompt = if was_on {
+                "WA.ini already exists. Overwrite it with your original backed-up Worms Armageddon Registry settings?"
+            } else {
+                "WA.ini already exists. Overwrite it with your Worms Armageddon Registry settings?"
+            };
+            let ok = if exists {
+                show_msg(ui.hwnd, "Overwrite WA.ini?", prompt, MB_YESNO | MB_ICONQUESTION) == IDYES
+            } else {
+                true
+            };
+            if ok {
+                let res = S_APP.with(|cell| {
+                    let Ok(mut b) = cell.try_borrow_mut() else {
+                        return Err("UI busy".to_string());
+                    };
+                    let Some(st) = b.as_mut() else {
+                        return Err("App state unavailable".to_string());
+                    };
+                    let prof = st.cfg.active_profile.clone();
+                    let was_on = st.cfg.private_cfg_enabled;
+                    let msg = import_registry_to_wa_ini(&st.wa_dir, &prof, was_on)?;
+                    st.cfg.private_cfg_enabled = true;
+                    let _ = st.cfg.save(&st.wa_dir);
+                    SendMessageW(ui.h_chk_private_cfg, BM_SETCHECK, 1, 0);
+                    set_status(ui, &msg);
+                    Ok(msg)
+                });
+                if let Err(e) = res {
+                    show_msg(ui.hwnd, "Import Failed", &e, MB_OK | MB_ICONERROR);
+                }
+            }
+        }
         SimpleModal::ConfirmPlay { prompt } => {
             if show_msg(ui.hwnd, "Conflicting Modules", &prompt, MB_YESNO | MB_ICONWARNING) == IDYES
             {
@@ -1880,7 +2018,7 @@ unsafe extern "system" fn simple_wndproc(
 
             let h_lbl_banner = create_ctrl(
                 "STATIC",
-                "  Ready — click 'Check for Conflicts' to verify your modules.",
+                "  Ready - click 'Check for Conflicts' to verify your modules.",
                 WS_CHILD | WS_VISIBLE | WS_BORDER | SS_CENTERIMAGE,
                 0,
                 hwnd,
@@ -1957,6 +2095,36 @@ unsafe extern "system" fn simple_wndproc(
             EnableWindow(h_btn_down, 0);
             EnableWindow(h_btn_reset_order, 0);
 
+            let h_chk_wormkit = create_ctrl(
+                "BUTTON",
+                "Enable WormKit",
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
+                0,
+                hwnd,
+                SID_CHK_WORMKIT,
+                font,
+            );
+            SendMessageW(h_chk_wormkit, BM_SETCHECK, 1, 0);
+
+            let h_chk_private_cfg = create_ctrl(
+                "BUTTON",
+                "wkExPrivateCfg",
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
+                0,
+                hwnd,
+                SID_CHK_PRIVATE_CFG,
+                font,
+            );
+            let h_btn_import_reg = create_ctrl(
+                "BUTTON",
+                "Import Reg...",
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                0,
+                hwnd,
+                SID_BTN_IMPORT_REG,
+                font,
+            );
+
             let h_btn_check = create_ctrl(
                 "BUTTON",
                 "Check for Conflicts",
@@ -2030,6 +2198,9 @@ unsafe extern "system" fn simple_wndproc(
                 h_btn_up,
                 h_btn_down,
                 h_btn_reset_order,
+                h_chk_wormkit,
+                h_chk_private_cfg,
+                h_btn_import_reg,
                 h_btn_check,
                 h_btn_replay,
                 h_btn_config,
@@ -2225,12 +2396,56 @@ unsafe extern "system" fn simple_wndproc(
                     SID_COMBO_PROFILE if code == CBN_SELCHANGE => {
                         let sel = SendMessageW(ui.h_combo_prof, CB_GETCURSEL, 0, 0) as usize;
                         if let Some(p) = st.cfg.profiles.get(sel) {
-                            st.cfg.active_profile = p.name.clone();
+                            let old_prof = st.cfg.active_profile.clone();
+                            let new_prof = p.name.clone();
+                            if st.cfg.private_cfg_enabled && !old_prof.eq_ignore_ascii_case(&new_prof) {
+                                if let Err(e) = switch_private_cfg_profile(
+                                    &st.wa_dir,
+                                    &old_prof,
+                                    &new_prof,
+                                    st.cfg.wormkit_enabled,
+                                ) {
+                                    set_status(&ui, &format!("WA.ini profile switch failed: {}", e));
+                                }
+                            }
+                            st.cfg.active_profile = new_prof;
                             let _ = st.cfg.save(&st.wa_dir);
                             st.rescan(&ui);
                         }
                         SimpleModal::None
                     }
+                    SID_CHK_PRIVATE_CFG => {
+                        let enabled = SendMessageW(ui.h_chk_private_cfg, BM_GETCHECK, 0, 0) != 0;
+                        let prof = st.cfg.active_profile.clone();
+                        let wk = st.cfg.wormkit_enabled;
+                        let res = if enabled {
+                            enable_private_cfg(&st.wa_dir, &prof, wk)
+                        } else {
+                            disable_private_cfg(&st.wa_dir, &prof)
+                        };
+                        match res {
+                            Ok(msg) => {
+                                st.cfg.private_cfg_enabled = enabled;
+                                let _ = st.cfg.save(&st.wa_dir);
+                                set_status(&ui, &msg);
+                                SimpleModal::None
+                            }
+                            Err(e) => {
+                                SendMessageW(
+                                    ui.h_chk_private_cfg,
+                                    BM_SETCHECK,
+                                    st.cfg.private_cfg_enabled as WPARAM,
+                                    0,
+                                );
+                                SimpleModal::Message {
+                                    title: "wkExPrivateCfg Error".into(),
+                                    body: e,
+                                    flags: MB_OK | MB_ICONERROR,
+                                }
+                            }
+                        }
+                    }
+                    SID_BTN_IMPORT_REG => SimpleModal::ConfirmImportRegistry,
                     SID_BTN_CHECK => st.start_check(&ui),
                     SID_BTN_REPLAY => st.request_replay_probe(),
                     SID_BTN_CONFIG => {
@@ -2261,6 +2476,19 @@ unsafe extern "system" fn simple_wndproc(
                     }
                     SID_BTN_RESET_ORDER => {
                         st.reset_order(&ui);
+                        SimpleModal::None
+                    }
+                    SID_CHK_WORMKIT => {
+                        let enabled = SendMessageW(ui.h_chk_wormkit, BM_GETCHECK, 0, 0) != 0;
+                        st.cfg.wormkit_enabled = enabled;
+                        let _ = st.cfg.save(&st.wa_dir);
+                        let _ = write_hkcu_load_wormkit(enabled);
+                        let _ = ensure_wa_ini_load_wormkit(&st.wa_dir, enabled);
+                        if enabled {
+                            set_status(&ui, "WormKit ENABLED (LoadWormKitModules=1 in Registry & WA.ini)");
+                        } else {
+                            set_status(&ui, "WormKit DISABLED (LoadWormKitModules=0; WA will launch with /nowk)");
+                        }
                         SimpleModal::None
                     }
                     SID_BTN_PLAY => st.play(&ui, false),

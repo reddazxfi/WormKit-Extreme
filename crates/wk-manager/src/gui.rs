@@ -11,10 +11,14 @@
 #![allow(non_snake_case)]
 
 use crate::probe_runner::{
-    default_watchdog_log_path, find_sample_replay, launch_wa_standard, launch_wa_with_monitor,
-    run_full_diagnosis, run_replay_probe,
+    append_nowk_arg, default_watchdog_log_path, find_sample_replay, launch_wa_standard,
+    launch_wa_with_monitor, run_full_diagnosis, run_replay_probe,
 };
-use crate::registry::{detect_wa_dir, read_hkcu_load_wormkit, write_hkcu_load_wormkit};
+use crate::registry::{
+    apply_wa_ini_to_registry, detect_wa_dir, disable_private_cfg, enable_private_cfg,
+    import_registry_to_wa_ini, read_hkcu_load_wormkit, spawn_wa_ini_writeback_watcher,
+    switch_private_cfg_profile, write_hkcu_load_wormkit,
+};
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
@@ -23,11 +27,11 @@ use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
-use wk_common::analyzer::{analyze_with_version, format_markdown_report, AnalysisResult, ConflictSeverity};
+use wk_common::analyzer::{analyze_with_version, append_wormkitds_finding, format_markdown_report, AnalysisResult, ConflictSeverity};
 use wk_common::cache::{clear_cache, compute_fingerprint, load_cached, save_cached};
 use wk_common::conflicts_db::load_rules;
 use wk_common::ini::{ensure_wa_ini_load_wormkit, read_wa_ini_load_wormkit, IniDocument};
-use wk_common::pe_scan::{detect_wa_version, discover_module_configs, inspect_pe_file, PeStaticInfo};
+use wk_common::pe_scan::{detect_wa_version, detect_wormkitds, discover_module_configs, inspect_pe_file, PeStaticInfo, WormKitDsStatus};
 use wk_common::profiles::{
     apply_staging_on_disk, discover_wk_modules, DiscoveredModule, LaunchBackend, ManagerConfig,
     Profile, UiMode,
@@ -55,12 +59,12 @@ use windows_sys::Win32::UI::Controls::{
     InitCommonControlsEx, ICC_LISTVIEW_CLASSES, ICC_STANDARD_CLASSES, ICC_TAB_CLASSES,
     INITCOMMONCONTROLSEX, LVCF_FMT, LVCF_SUBITEM, LVCF_TEXT, LVCF_WIDTH, LVCFMT_LEFT, LVCOLUMNW,
     LVIF_STATE, LVIF_TEXT, LVIS_FOCUSED, LVIS_SELECTED, LVITEMW, LVM_DELETEALLITEMS,
-    LVM_GETITEMSTATE, LVM_GETNEXTITEM,
-    LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEMSTATE,
-    LVM_SETITEMTEXTW, LVNI_SELECTED, LVN_ITEMCHANGED, LVS_EX_CHECKBOXES, LVS_EX_FULLROWSELECT,
-    LVS_EX_GRIDLINES, LVS_REPORT, LVS_SHOWSELALWAYS, LVS_SINGLESEL, NMHDR, NMLISTVIEW,
-    SB_SETTEXTW, STATUSCLASSNAMEW, TCIF_TEXT, TCITEMW, TCM_GETCURSEL, TCM_INSERTITEMW,
-    TCM_SETCURSEL, TCN_SELCHANGE, WC_LISTVIEWW, WC_TABCONTROLW,
+    LVM_GETITEMSTATE, LVM_GETNEXTITEM, LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETCOLUMNW,
+    LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEMSTATE, LVM_SETITEMTEXTW, LVNI_SELECTED,
+    LVN_COLUMNCLICK, LVN_ITEMCHANGED, LVS_EX_CHECKBOXES, LVS_EX_FULLROWSELECT, LVS_EX_GRIDLINES,
+    LVS_REPORT, LVS_SHOWSELALWAYS, LVS_SINGLESEL, NMHDR, NMLISTVIEW, SB_SETTEXTW,
+    STATUSCLASSNAMEW, TCIF_TEXT, TCITEMW, TCM_GETCURSEL, TCM_INSERTITEMW, TCM_SETCURSEL,
+    TCN_SELCHANGE, WC_LISTVIEWW, WC_TABCONTROLW,
 };
 use windows_sys::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
@@ -77,7 +81,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     SetWindowPos, SetWindowTextW, ShowWindow, SystemParametersInfoW, TranslateMessage,
     BM_GETCHECK, BM_SETCHECK, CBN_SELCHANGE, CB_ADDSTRING, CB_GETCURSEL, CB_RESETCONTENT,
     CB_SETCURSEL, HICON, HWND_BOTTOM, ICON_BIG, ICON_SMALL, IDC_ARROW, IDYES, IMAGE_ICON,
-    LR_DEFAULTSIZE, LR_SHARED, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_YESNO,
+    LR_DEFAULTSIZE, LR_SHARED, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONQUESTION, MB_ICONWARNING,
+    MB_OK, MB_YESNO,
     MSG, NONCLIENTMETRICSW, SM_CXSMICON, SM_CYSMICON, SPI_GETNONCLIENTMETRICS, SWP_NOACTIVATE,
     SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOW, WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE,
     WM_CTLCOLORBTN, WM_CTLCOLORSTATIC, WM_DESTROY, WM_KEYDOWN, WM_NOTIFY, WM_SETFONT,
@@ -111,6 +116,7 @@ pub const ID_BTN_ANALYZE: isize = 106;
 pub const ID_BTN_DEEP_SCAN: isize = 107;
 pub const ID_TAB_MAIN: isize = 108;
 pub const ID_BTN_SIMPLE_VIEW: isize = 109;
+pub const ID_CHK_WORMKIT: isize = 110;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AdvGuiExit {
@@ -169,6 +175,8 @@ pub const ID_CHK_REPLAY_FF: isize = 511;
 pub const ID_EDIT_EXTRA_ARGS: isize = 508;
 pub const ID_BTN_CLEAR_CACHE: isize = 509;
 pub const ID_BTN_SAVE_OPTS: isize = 510;
+pub const ID_CHK_PRIVATE_CFG: isize = 512;
+pub const ID_BTN_IMPORT_REG: isize = 513;
 
 // Shared result channel for worker thread -> UI thread
 static PROBE_STATUS_MSG: Mutex<Option<String>> = Mutex::new(None);
@@ -184,6 +192,7 @@ struct UiHandles {
     font: HFONT,
     // Top bar
     h_edit_dir: HWND,
+    h_chk_wormkit: HWND,
     h_btn_browse: HWND,
     h_combo_prof: HWND,
     h_btn_new_prof: HWND,
@@ -239,6 +248,8 @@ struct UiHandles {
     h_chk_stale_wb: HWND,
     h_chk_watchdog: HWND,
     h_chk_replay_ff: HWND,
+    h_chk_private_cfg: HWND,
+    h_btn_import_reg: HWND,
     h_lbl_args: HWND,
     h_edit_args: HWND,
     h_btn_clear_cache: HWND,
@@ -256,6 +267,10 @@ struct AppData {
     cfg: ManagerConfig,
     modules: Vec<ModuleUiRow>,
     analysis: AnalysisResult,
+    /// `(column_index, ascending)` for Tab 1 Findings ListView. Default `(0, false)` = Severity desc.
+    findings_sort: (usize, bool),
+    /// Optional `(column_index, ascending)` for Tab 1 Hooks ListView (`None` = capture order).
+    hooks_sort: Option<(usize, bool)>,
     probe_running: bool,
     active_tab: usize,
     cfg_selected_mod: Option<String>,
@@ -276,6 +291,7 @@ enum DeferredModal {
     BrowseFolder,
     PickReplayFile { initial_dir: PathBuf, default_file: Option<PathBuf> },
     ConfirmPlayWithConflicts { prompt: String },
+    ConfirmImportRegistry,
     CaptureRemapKey { is_source: bool },
 }
 
@@ -427,6 +443,31 @@ unsafe fn lv_add_col(lv: HWND, idx: i32, title: &str, width: i32) {
         cxIdeal: 0,
     };
     SendMessageW(lv, LVM_INSERTCOLUMNW, idx as WPARAM, &col as *const _ as LPARAM);
+}
+
+unsafe fn lv_update_sort_headers(lv: HWND, labels: &[&str], active: Option<(usize, bool)>) {
+    for (idx, &label) in labels.iter().enumerate() {
+        let text = match active {
+            Some((col, true)) if col == idx => format!("{} \u{25B2}", label),
+            Some((col, false)) if col == idx => format!("{} \u{25BC}", label),
+            _ => label.to_string(),
+        };
+        let mut w = to_wide(&text);
+        let col = LVCOLUMNW {
+            mask: LVCF_TEXT,
+            fmt: 0,
+            cx: 0,
+            pszText: w.as_mut_ptr(),
+            cchTextMax: 0,
+            iSubItem: idx as i32,
+            iImage: 0,
+            iOrder: 0,
+            cxMin: 0,
+            cxDefault: 0,
+            cxIdeal: 0,
+        };
+        SendMessageW(lv, LVM_SETCOLUMNW, idx as WPARAM, &col as *const _ as LPARAM);
+    }
 }
 
 unsafe fn lv_add_row(lv: HWND, row: i32, cols: &[&str], checked: Option<bool>) {
@@ -748,8 +789,9 @@ impl UiHandles {
         let h = (rc.bottom - rc.top).max(s(520));
         let pad = s(10);
 
-        // Top Row 1: WA Folder + Browse
-        MoveWindow(self.h_edit_dir, pad, pad, w - s(110), s(24), 0);
+        // Top Row 1: WA Folder + Enable WormKit + Browse
+        MoveWindow(self.h_edit_dir, pad, pad, w - s(230), s(24), 0);
+        MoveWindow(self.h_chk_wormkit, w - s(212), pad + s(2), s(112), s(20), 0);
         MoveWindow(self.h_btn_browse, w - s(94), pad, s(84), s(24), 0);
 
         // Top Row 2: Profile combo + Duplicate + Simple View + Play / Analyze / Deep Scan
@@ -841,10 +883,12 @@ impl UiHandles {
         MoveWindow(self.h_chk_stale_wb, ix, iy + s(156), iw, s(22), 0);
         MoveWindow(self.h_chk_watchdog, ix, iy + s(182), iw, s(22), 0);
         MoveWindow(self.h_chk_replay_ff, ix, iy + s(208), iw, s(22), 0);
-        MoveWindow(self.h_lbl_args, ix, iy + s(242), s(170), s(22), 0);
-        MoveWindow(self.h_edit_args, ix + s(174), iy + s(240), iw - s(174), s(24), 0);
-        MoveWindow(self.h_btn_clear_cache, ix, iy + s(278), s(160), s(28), 0);
-        MoveWindow(self.h_btn_save_opts, ix + s(170), iy + s(278), s(130), s(28), 0);
+        MoveWindow(self.h_chk_private_cfg, ix, iy + s(238), (iw - s(190)).max(s(220)), s(22), 0);
+        MoveWindow(self.h_btn_import_reg, ix + iw - s(180), iy + s(235), s(180), s(26), 0);
+        MoveWindow(self.h_lbl_args, ix, iy + s(272), s(170), s(22), 0);
+        MoveWindow(self.h_edit_args, ix + s(174), iy + s(270), iw - s(174), s(24), 0);
+        MoveWindow(self.h_btn_clear_cache, ix, iy + s(308), s(160), s(28), 0);
+        MoveWindow(self.h_btn_save_opts, ix + s(170), iy + s(308), s(130), s(28), 0);
 
         // Status bar
         SendMessageW(self.h_status, WM_SIZE, 0, 0);
@@ -937,11 +981,12 @@ impl AppData {
                 }
             }
         }
+        let wa_ver = detect_wa_version(&self.wa_dir);
         if !loaded_from_cache {
             let rules = load_rules(&self.wa_dir);
-            let wa_ver = detect_wa_version(&self.wa_dir);
             self.analysis = analyze_with_version(&enabled_names, wa_ver, &rules, None, &[]);
         }
+        append_wormkitds_finding(&mut self.analysis, detect_wormkitds(&self.wa_dir), wa_ver);
 
         self.refresh_modules_listview(ui);
         self.refresh_conflicts_tab(ui);
@@ -954,7 +999,7 @@ impl AppData {
             .unwrap_or_else(|| "WA (unknown ver)".into());
         let msg = if !wa_ok {
             format!(
-                "WA.exe not found in {} — click Browse to select your Worms Armageddon folder.",
+                "WA.exe not found in {} - click Browse to select your Worms Armageddon folder.",
                 self.wa_dir.display()
             )
         } else {
@@ -965,7 +1010,7 @@ impl AppData {
                 .filter(|f| f.severity >= ConflictSeverity::HardConflict)
                 .count();
             format!(
-                "Ready — {} | {} WormKit module(s) | Profile: {} | {}{}",
+                "Ready - {} | {} WormKit module(s) | Profile: {} | {}{}",
                 wa_ver_str,
                 self.modules.len(),
                 self.cfg.active_profile,
@@ -1118,7 +1163,7 @@ impl AppData {
             set_status(
                 ui,
                 &format!(
-                    "Moved {} to load order #{} — Play WA & Analyze will use this order (no files renamed).",
+                    "Moved {} to load order #{} - Play WA & Analyze will use this order (no files renamed).",
                     name,
                     new_idx + 1
                 ),
@@ -1135,9 +1180,62 @@ impl AppData {
     }
 
     unsafe fn refresh_conflicts_tab(&self, ui: &UiHandles) {
+        const FINDING_COLS: &[&str] = &["Severity", "Category", "Modules", "Summary", "Details"];
+        const HOOK_COLS: &[&str] = &[
+            "Module",
+            "Target + RVA",
+            "Len",
+            "Kind",
+            "Original -> Patched",
+            "Notes",
+        ];
+
         SUPPRESS_LV_NOTIFY.store(true, Ordering::SeqCst);
+        lv_update_sort_headers(ui.h_lv_findings, FINDING_COLS, Some(self.findings_sort));
         SendMessageW(ui.h_lv_findings, LVM_DELETEALLITEMS, 0, 0);
-        for (i, f) in self.analysis.findings.iter().enumerate() {
+
+        let (f_col, f_asc) = self.findings_sort;
+        let mut sorted_findings: Vec<&wk_common::analyzer::ConflictFinding> =
+            self.analysis.findings.iter().collect();
+        sorted_findings.sort_by(|a, b| {
+            let ord = match f_col {
+                0 => a.severity.cmp(&b.severity),
+                1 => a
+                    .category
+                    .to_ascii_lowercase()
+                    .cmp(&b.category.to_ascii_lowercase()),
+                2 => a
+                    .modules
+                    .join(", ")
+                    .to_ascii_lowercase()
+                    .cmp(&b.modules.join(", ").to_ascii_lowercase()),
+                3 => a
+                    .summary
+                    .to_ascii_lowercase()
+                    .cmp(&b.summary.to_ascii_lowercase()),
+                4 => a
+                    .detail
+                    .to_ascii_lowercase()
+                    .cmp(&b.detail.to_ascii_lowercase()),
+                _ => a.severity.cmp(&b.severity),
+            };
+            let primary = if f_asc { ord } else { ord.reverse() };
+            primary
+                .then_with(|| b.severity.cmp(&a.severity))
+                .then_with(|| {
+                    a.category
+                        .to_ascii_lowercase()
+                        .cmp(&b.category.to_ascii_lowercase())
+                })
+                .then_with(|| {
+                    a.modules
+                        .join(", ")
+                        .to_ascii_lowercase()
+                        .cmp(&b.modules.join(", ").to_ascii_lowercase())
+                })
+        });
+
+        for (i, f) in sorted_findings.iter().enumerate() {
             let sev = match f.severity {
                 ConflictSeverity::Crash => "CRASH",
                 ConflictSeverity::HardConflict => "CONFLICT",
@@ -1153,12 +1251,14 @@ impl AppData {
             );
         }
 
+        lv_update_sort_headers(ui.h_lv_hooks, HOOK_COLS, self.hooks_sort);
         SendMessageW(ui.h_lv_hooks, LVM_DELETEALLITEMS, 0, 0);
         if let Some(rep) = &self.analysis.combined_report {
-            let mut row = 0i32;
+            // (owner, target_sort_mod, target_sort_rva, tgt_display, len, kind, bytes, note)
+            let mut hook_rows: Vec<(String, String, u32, String, u32, String, String, String)> =
+                Vec::new();
             for p in &rep.patches {
                 let tgt = format!("{}+0x{:X}", p.target_module, p.rva);
-                let len = p.length.to_string();
                 let kind = format!("{:?}", p.kind);
                 let bytes = format!("{} -> {}", p.orig_hex, p.new_hex);
                 let note = match (&p.prev_owner, &p.jump_target_module) {
@@ -1166,42 +1266,67 @@ impl AppData {
                     (None, Some(jm)) => format!("-> {}", jm),
                     _ => String::new(),
                 };
-                lv_add_row(
-                    ui.h_lv_hooks,
-                    row,
-                    &[&p.owner_module, &tgt, &len, &kind, &bytes, &note],
-                    None,
-                );
-                row += 1;
+                hook_rows.push((
+                    p.owner_module.clone(),
+                    p.target_module.to_ascii_lowercase(),
+                    p.rva,
+                    tgt,
+                    p.length,
+                    kind,
+                    bytes,
+                    note,
+                ));
             }
             for h in &rep.iat_hooks {
                 let tgt = format!("{}+0x{:X}", h.target_module, h.iat_rva);
                 let bytes = format!("0x{:08X} -> 0x{:08X}", h.orig_addr, h.new_addr);
                 let note = format!("{}!{} -> {}", h.import_dll, h.import_name, h.hook_module);
-                lv_add_row(
-                    ui.h_lv_hooks,
-                    row,
-                    &[&h.owner_module, &tgt, "4", "IAT", &bytes, &note],
-                    None,
-                );
-                row += 1;
+                hook_rows.push((
+                    h.owner_module.clone(),
+                    h.target_module.to_ascii_lowercase(),
+                    h.iat_rva,
+                    tgt,
+                    4,
+                    "IAT".into(),
+                    bytes,
+                    note,
+                ));
             }
             for w in &rep.wndproc_hooks {
                 let bytes = format!("0x{:08X} -> 0x{:08X}", w.prev_proc, w.new_proc);
+                hook_rows.push((
+                    w.owner_module.clone(),
+                    "user32!gwl_wndproc".into(),
+                    0,
+                    "user32!GWL_WNDPROC".into(),
+                    4,
+                    "WndProc".into(),
+                    bytes,
+                    String::new(),
+                ));
+            }
+            if let Some((h_col, h_asc)) = self.hooks_sort {
+                hook_rows.sort_by(|a, b| {
+                    let ord = match h_col {
+                        0 => a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()),
+                        1 => a.1.cmp(&b.1).then_with(|| a.2.cmp(&b.2)),
+                        2 => a.4.cmp(&b.4),
+                        3 => a.5.to_ascii_lowercase().cmp(&b.5.to_ascii_lowercase()),
+                        4 => a.6.to_ascii_lowercase().cmp(&b.6.to_ascii_lowercase()),
+                        5 => a.7.to_ascii_lowercase().cmp(&b.7.to_ascii_lowercase()),
+                        _ => std::cmp::Ordering::Equal,
+                    };
+                    if h_asc { ord } else { ord.reverse() }
+                });
+            }
+            for (row, r) in hook_rows.iter().enumerate() {
+                let len = r.4.to_string();
                 lv_add_row(
                     ui.h_lv_hooks,
-                    row,
-                    &[
-                        &w.owner_module,
-                        "user32!GWL_WNDPROC",
-                        "4",
-                        "WndProc",
-                        &bytes,
-                        "",
-                    ],
+                    row as i32,
+                    &[&r.0, &r.3, &len, &r.5, &r.6, &r.7],
                     None,
                 );
-                row += 1;
             }
         }
         SUPPRESS_LV_NOTIFY.store(false, Ordering::SeqCst);
@@ -1435,16 +1560,23 @@ impl AppData {
                 }
             }
         };
+        let wkds_suffix = if detect_wormkitds(&self.wa_dir) == WormKitDsStatus::WormKitDs {
+            "   |   WARNING: WormKitDS (dsound.dll) present!"
+        } else {
+            ""
+        };
         set_window_text(
             ui.h_lbl_wk_status,
             &format!(
-                "LoadWormKitModules Status — Registry (HKCU): {}   |   Portable WA.ini: {}",
-                reg, ini
+                "LoadWormKitModules Status: Registry (HKCU): {}   |   Portable WA.ini: {}{}",
+                reg, ini, wkds_suffix
             ),
         );
     }
 
     unsafe fn sync_options_tab(&self, ui: &UiHandles) {
+        SendMessageW(ui.h_chk_wormkit, BM_SETCHECK, self.cfg.wormkit_enabled as WPARAM, 0);
+        SendMessageW(ui.h_chk_private_cfg, BM_SETCHECK, self.cfg.private_cfg_enabled as WPARAM, 0);
         let is_staging = self.cfg.launch_backend == LaunchBackend::StandardStaging;
         SendMessageW(ui.h_radio_staging, BM_SETCHECK, is_staging as WPARAM, 0);
         SendMessageW(ui.h_radio_filter, BM_SETCHECK, (!is_staging) as WPARAM, 0);
@@ -1519,6 +1651,8 @@ impl AppData {
             ui.h_chk_stale_wb,
             ui.h_chk_watchdog,
             ui.h_chk_replay_ff,
+            ui.h_chk_private_cfg,
+            ui.h_btn_import_reg,
             ui.h_lbl_args,
             ui.h_edit_args,
             ui.h_btn_clear_cache,
@@ -1552,6 +1686,7 @@ impl AppData {
         if self.cfg.launch_backend == LaunchBackend::StandardStaging {
             let _ = apply_staging_on_disk(&self.wa_dir, &self.cfg);
         }
+        let restore_wk_off = self.cfg.auto_fix_load_wormkit && !self.cfg.wormkit_enabled;
         if self.cfg.auto_fix_load_wormkit {
             let _ = write_hkcu_load_wormkit(true);
             let _ = ensure_wa_ini_load_wormkit(&self.wa_dir, true);
@@ -1606,6 +1741,10 @@ impl AppData {
             } else {
                 "Diagnosis".to_string()
             };
+            if restore_wk_off {
+                let _ = write_hkcu_load_wormkit(false);
+                let _ = ensure_wa_ini_load_wormkit(&wa_dir, false);
+            }
             let final_res = res.map(|analysis| {
                 if let Ok(fp) =
                     compute_fingerprint(&wa_dir, &enabled_pairs, cfg.launch_backend, deep_scan)
@@ -1663,6 +1802,7 @@ impl AppData {
         if self.cfg.launch_backend == LaunchBackend::StandardStaging {
             let _ = apply_staging_on_disk(&self.wa_dir, &self.cfg);
         }
+        let restore_wk_off = self.cfg.auto_fix_load_wormkit && !self.cfg.wormkit_enabled;
         if self.cfg.auto_fix_load_wormkit {
             let _ = write_hkcu_load_wormkit(true);
             let _ = ensure_wa_ini_load_wormkit(&self.wa_dir, true);
@@ -1692,13 +1832,13 @@ impl AppData {
             ui,
             &if fast_forward {
                 format!(
-                    "Running fast-forward replay hook test (/playat {} 999 — up to {}s)...",
+                    "Running fast-forward replay hook test (/playat {} 999, up to {}s)...",
                     replay_name,
                     max_wait_ms / 1000
                 )
             } else {
                 format!(
-                    "Running headless replay hook test (/getlog {} — up to {}s)...",
+                    "Running headless replay hook test (/getlog {}, up to {}s)...",
                     replay_name,
                     max_wait_ms / 1000
                 )
@@ -1725,6 +1865,10 @@ impl AppData {
                     }
                 },
             );
+            if restore_wk_off {
+                let _ = write_hkcu_load_wormkit(false);
+                let _ = ensure_wa_ini_load_wormkit(&wa_dir, false);
+            }
             let final_res = res.map(|analysis| {
                 (
                     analysis,
@@ -1747,6 +1891,45 @@ impl AppData {
                 title: "WA.exe Not Found".into(),
                 body: "Please select your Worms Armageddon folder first.".into(),
                 flags: MB_OK | MB_ICONWARNING,
+            };
+        }
+
+        if self.cfg.private_cfg_enabled {
+            if let Err(e) = apply_wa_ini_to_registry(&self.wa_dir) {
+                return DeferredModal::Message {
+                    title: "wkExPrivateCfg Error".into(),
+                    body: format!("Failed to apply WA.ini to Registry:\n{}", e),
+                    flags: MB_OK | MB_ICONERROR,
+                };
+            }
+        }
+
+        if !self.cfg.wormkit_enabled {
+            let _ = write_hkcu_load_wormkit(false);
+            let _ = ensure_wa_ini_load_wormkit(&self.wa_dir, false);
+            self.refresh_wk_status_label(ui);
+            let _ = self.cfg.save(&self.wa_dir);
+            let args = append_nowk_arg(&self.cfg.current_profile().extra_args);
+            return match launch_wa_standard(&self.wa_dir, &args) {
+                Ok(pid) => {
+                    if self.cfg.private_cfg_enabled {
+                        spawn_wa_ini_writeback_watcher(
+                            pid,
+                            self.wa_dir.clone(),
+                            self.cfg.active_profile.clone(),
+                        );
+                    }
+                    set_status(
+                        ui,
+                        &format!("Launched WA.exe with WormKit OFF (/nowk, PID {})", pid),
+                    );
+                    DeferredModal::None
+                }
+                Err(e) => DeferredModal::Message {
+                    title: "Launch Failed".into(),
+                    body: e,
+                    flags: MB_OK | MB_ICONERROR,
+                },
             };
         }
 
@@ -1845,6 +2028,13 @@ impl AppData {
 
         match launch_res {
             Ok(pid) => {
+                if self.cfg.private_cfg_enabled {
+                    spawn_wa_ini_writeback_watcher(
+                        pid,
+                        self.wa_dir.clone(),
+                        self.cfg.active_profile.clone(),
+                    );
+                }
                 if has_custom_order {
                     set_status(
                         ui,
@@ -1949,6 +2139,53 @@ unsafe fn run_deferred_modal(ui: &UiHandles, modal: DeferredModal) {
                 run_deferred_modal(ui, next);
             }
         }
+        DeferredModal::ConfirmImportRegistry => {
+            let (exists, was_on) = APP.with(|cell| {
+                cell.try_borrow()
+                    .ok()
+                    .and_then(|b| {
+                        b.as_ref().map(|st| {
+                            (
+                                st.wa_dir.join("WA.ini").is_file(),
+                                st.cfg.private_cfg_enabled,
+                            )
+                        })
+                    })
+                    .unwrap_or((false, false))
+            });
+            let prompt = if was_on {
+                "WA.ini already exists. Overwrite it with your original backed-up Worms Armageddon Registry settings?"
+            } else {
+                "WA.ini already exists. Overwrite it with your Worms Armageddon Registry settings?"
+            };
+            let ok = if exists {
+                show_msg(ui.hwnd, "Overwrite WA.ini?", prompt, MB_YESNO | MB_ICONQUESTION) == IDYES
+            } else {
+                true
+            };
+            if ok {
+                let res = APP.with(|cell| {
+                    let Ok(mut b) = cell.try_borrow_mut() else {
+                        return Err("UI busy".to_string());
+                    };
+                    let Some(st) = b.as_mut() else {
+                        return Err("App state unavailable".to_string());
+                    };
+                    let prof = st.cfg.active_profile.clone();
+                    let was_on = st.cfg.private_cfg_enabled;
+                    let msg = import_registry_to_wa_ini(&st.wa_dir, &prof, was_on)?;
+                    st.cfg.private_cfg_enabled = true;
+                    let _ = st.cfg.save(&st.wa_dir);
+                    SendMessageW(ui.h_chk_private_cfg, BM_SETCHECK, 1, 0);
+                    st.refresh_wk_status_label(ui);
+                    set_status(ui, &msg);
+                    Ok(msg)
+                });
+                if let Err(e) = res {
+                    show_msg(ui.hwnd, "Import Failed", &e, MB_OK | MB_ICONERROR);
+                }
+            }
+        }
         DeferredModal::CaptureRemapKey { is_source } => {
             let prompt = if is_source {
                 "Press the PHYSICAL key you want to remap...\n(Press Escape to cancel)"
@@ -2008,6 +2245,20 @@ unsafe extern "system" fn main_wndproc(
                 ID_EDIT_WA_DIR,
                 font,
             );
+            let h_chk_wormkit = create_ctrl(
+                "BUTTON",
+                "Enable WormKit",
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
+                0,
+                0,
+                0,
+                112,
+                20,
+                hwnd,
+                ID_CHK_WORMKIT,
+                font,
+            );
+            SendMessageW(h_chk_wormkit, BM_SETCHECK, 1, 0);
             let h_btn_browse = create_ctrl(
                 "BUTTON",
                 "Browse...",
@@ -2605,7 +2856,7 @@ unsafe extern "system" fn main_wndproc(
             );
             let h_radio_staging = create_ctrl(
                 "BUTTON",
-                "Standard Safe Staging (Moves disabled DLLs to WormKit_Disabled\\ — Zero Injection, AV-Friendly)",
+                "Standard Safe Staging (Moves disabled DLLs to WormKit_Disabled\\ - Zero Injection, AV-Friendly)",
                 WS_CHILD | WS_TABSTOP | WS_GROUP | BS_AUTORADIOBUTTON,
                 0,
                 0,
@@ -2618,7 +2869,7 @@ unsafe extern "system" fn main_wndproc(
             );
             let h_radio_filter = create_ctrl(
                 "BUTTON",
-                "In-Memory Filter (Hides disabled DLLs in memory — No disk moves, works in read-only Program Files)",
+                "In-Memory Filter (Hides disabled DLLs in memory - No disk moves, works in read-only Program Files)",
                 WS_CHILD | WS_TABSTOP | BS_AUTORADIOBUTTON,
                 0,
                 0,
@@ -2681,6 +2932,32 @@ unsafe extern "system" fn main_wndproc(
                 ID_CHK_REPLAY_FF,
                 font,
             );
+            let h_chk_private_cfg = create_ctrl(
+                "BUTTON",
+                "wkExPrivateCfg (Per-profile WA.ini <-> Registry swapper)",
+                WS_CHILD | WS_TABSTOP | BS_AUTOCHECKBOX,
+                0,
+                0,
+                0,
+                400,
+                22,
+                hwnd,
+                ID_CHK_PRIVATE_CFG,
+                font,
+            );
+            let h_btn_import_reg = create_ctrl(
+                "BUTTON",
+                "Import from Registry...",
+                WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON,
+                0,
+                0,
+                0,
+                180,
+                26,
+                hwnd,
+                ID_BTN_IMPORT_REG,
+                font,
+            );
             let h_lbl_args = create_ctrl(
                 "STATIC",
                 "Extra WA.exe Arguments:",
@@ -2739,6 +3016,7 @@ unsafe extern "system" fn main_wndproc(
                 dpi,
                 font,
                 h_edit_dir,
+                h_chk_wormkit,
                 h_btn_browse,
                 h_combo_prof,
                 h_btn_new_prof,
@@ -2790,6 +3068,8 @@ unsafe extern "system" fn main_wndproc(
                 h_chk_stale_wb,
                 h_chk_watchdog,
                 h_chk_replay_ff,
+                h_chk_private_cfg,
+                h_btn_import_reg,
                 h_lbl_args,
                 h_edit_args,
                 h_btn_clear_cache,
@@ -2801,6 +3081,8 @@ unsafe extern "system" fn main_wndproc(
                 cfg: ManagerConfig::default(),
                 modules: Vec::new(),
                 analysis: AnalysisResult::default(),
+                findings_sort: (0, false),
+                hooks_sort: None,
                 probe_running: false,
                 active_tab: 0,
                 cfg_selected_mod: None,
@@ -2929,7 +3211,7 @@ unsafe extern "system" fn main_wndproc(
                                 set_status(
                                     &ui,
                                     &format!(
-                                        "{} complete ({:.1}s, {}) — {} module(s), {} hook(s), {} conflict(s), {} warning(s).",
+                                        "{} complete ({:.1}s, {}) - {} module(s), {} hook(s), {} conflict(s), {} warning(s).",
                                         label,
                                         dur_ms as f64 / 1000.0,
                                         end_reason,
@@ -3040,6 +3322,7 @@ unsafe extern "system" fn main_wndproc(
                             let rules = load_rules(&st.wa_dir);
                             let wa_ver = detect_wa_version(&st.wa_dir);
                             st.analysis = analyze_with_version(&enabled, wa_ver, &rules, None, &[]);
+                            append_wormkitds_finding(&mut st.analysis, detect_wormkitds(&st.wa_dir), wa_ver);
                             st.refresh_conflicts_tab(&ui);
                             set_status(
                                 &ui,
@@ -3081,6 +3364,34 @@ unsafe extern "system" fn main_wndproc(
                         }
                     });
                 }
+            } else if hdr.idFrom == ID_LV_FINDINGS as usize && hdr.code == LVN_COLUMNCLICK {
+                let col = (&*(lp as *const NMLISTVIEW)).iSubItem.max(0) as usize;
+                APP.with(|cell| {
+                    if let Ok(mut b) = cell.try_borrow_mut() {
+                        if let Some(st) = b.as_mut() {
+                            if st.findings_sort.0 == col {
+                                st.findings_sort.1 = !st.findings_sort.1;
+                            } else {
+                                // Severity defaults to worst-first (desc); text columns default A->Z (asc)
+                                st.findings_sort = (col, col != 0);
+                            }
+                            st.refresh_conflicts_tab(&ui);
+                        }
+                    }
+                });
+            } else if hdr.idFrom == ID_LV_HOOKS as usize && hdr.code == LVN_COLUMNCLICK {
+                let col = (&*(lp as *const NMLISTVIEW)).iSubItem.max(0) as usize;
+                APP.with(|cell| {
+                    if let Ok(mut b) = cell.try_borrow_mut() {
+                        if let Some(st) = b.as_mut() {
+                            st.hooks_sort = match st.hooks_sort {
+                                Some((c, asc)) if c == col => Some((col, !asc)),
+                                _ => Some((col, true)),
+                            };
+                            st.refresh_conflicts_tab(&ui);
+                        }
+                    }
+                });
             }
             0
         }
@@ -3108,10 +3419,69 @@ unsafe extern "system" fn main_wndproc(
                         DeferredModal::None
                     }
                     ID_BTN_BROWSE => DeferredModal::BrowseFolder,
+                    ID_CHK_WORMKIT => {
+                        let enabled = SendMessageW(ui.h_chk_wormkit, BM_GETCHECK, 0, 0) != 0;
+                        st.cfg.wormkit_enabled = enabled;
+                        let _ = st.cfg.save(&st.wa_dir);
+                        let _ = write_hkcu_load_wormkit(enabled);
+                        let _ = ensure_wa_ini_load_wormkit(&st.wa_dir, enabled);
+                        st.refresh_wk_status_label(&ui);
+                        if enabled {
+                            set_status(&ui, "WormKit ENABLED (LoadWormKitModules=1 in Registry & WA.ini)");
+                        } else {
+                            set_status(&ui, "WormKit DISABLED (LoadWormKitModules=0; WA will launch with /nowk)");
+                        }
+                        DeferredModal::None
+                    }
+                    ID_CHK_PRIVATE_CFG => {
+                        let enabled = SendMessageW(ui.h_chk_private_cfg, BM_GETCHECK, 0, 0) != 0;
+                        let prof = st.cfg.active_profile.clone();
+                        let wk = st.cfg.wormkit_enabled;
+                        let res = if enabled {
+                            enable_private_cfg(&st.wa_dir, &prof, wk)
+                        } else {
+                            disable_private_cfg(&st.wa_dir, &prof)
+                        };
+                        match res {
+                            Ok(msg) => {
+                                st.cfg.private_cfg_enabled = enabled;
+                                let _ = st.cfg.save(&st.wa_dir);
+                                st.refresh_wk_status_label(&ui);
+                                set_status(&ui, &msg);
+                                DeferredModal::None
+                            }
+                            Err(e) => {
+                                SendMessageW(
+                                    ui.h_chk_private_cfg,
+                                    BM_SETCHECK,
+                                    st.cfg.private_cfg_enabled as WPARAM,
+                                    0,
+                                );
+                                DeferredModal::Message {
+                                    title: "wkExPrivateCfg Error".into(),
+                                    body: e,
+                                    flags: MB_OK | MB_ICONERROR,
+                                }
+                            }
+                        }
+                    }
+                    ID_BTN_IMPORT_REG => DeferredModal::ConfirmImportRegistry,
                     ID_COMBO_PROFILE if code == CBN_SELCHANGE => {
                         let sel = SendMessageW(ui.h_combo_prof, CB_GETCURSEL, 0, 0) as usize;
                         if let Some(p) = st.cfg.profiles.get(sel) {
-                            st.cfg.active_profile = p.name.clone();
+                            let old_prof = st.cfg.active_profile.clone();
+                            let new_prof = p.name.clone();
+                            if st.cfg.private_cfg_enabled && !old_prof.eq_ignore_ascii_case(&new_prof) {
+                                if let Err(e) = switch_private_cfg_profile(
+                                    &st.wa_dir,
+                                    &old_prof,
+                                    &new_prof,
+                                    st.cfg.wormkit_enabled,
+                                ) {
+                                    set_status(&ui, &format!("WA.ini profile switch failed: {}", e));
+                                }
+                            }
+                            st.cfg.active_profile = new_prof;
                             let _ = st.cfg.save(&st.wa_dir);
                             st.sync_options_tab(&ui);
                             st.rescan_modules_and_cache(&ui);
@@ -3121,7 +3491,18 @@ unsafe extern "system" fn main_wndproc(
                     ID_BTN_NEW_PROFILE => {
                         let n = st.cfg.profiles.len() + 1;
                         let name = format!("Custom {}", n);
+                        let old_prof = st.cfg.active_profile.clone();
                         let cur = st.cfg.current_profile().clone();
+                        if st.cfg.private_cfg_enabled {
+                            if let Err(e) = switch_private_cfg_profile(
+                                &st.wa_dir,
+                                &old_prof,
+                                &name,
+                                st.cfg.wormkit_enabled,
+                            ) {
+                                set_status(&ui, &format!("WA.ini profile copy failed: {}", e));
+                            }
+                        }
                         st.cfg.profiles.push(Profile {
                             name: name.clone(),
                             disabled_modules: cur.disabled_modules,
@@ -3332,6 +3713,9 @@ unsafe extern "system" fn main_wndproc(
                     ID_BTN_FIX_WK => {
                         let r1 = write_hkcu_load_wormkit(true);
                         let r2 = ensure_wa_ini_load_wormkit(&st.wa_dir, true);
+                        st.cfg.wormkit_enabled = true;
+                        let _ = st.cfg.save(&st.wa_dir);
+                        SendMessageW(ui.h_chk_wormkit, BM_SETCHECK, 1, 0);
                         st.refresh_wk_status_label(&ui);
                         match (r1, r2) {
                             (Ok(()), Ok(_)) => {
@@ -3471,7 +3855,7 @@ pub fn run_gui(initial_dir: Option<PathBuf>) -> AdvGuiExit {
         RegisterClassW(&wc);
 
         let dpi = query_system_dpi(ptr::null_mut());
-        let title = to_wide("WormKit Extreme — Module Manager & Hook Conflict Analyzer");
+        let title = to_wide("WormKit Extreme - Module Manager & Hook Conflict Analyzer");
         let hwnd = CreateWindowExW(
             0,
             cls.as_ptr(),

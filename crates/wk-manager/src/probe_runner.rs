@@ -10,9 +10,9 @@ use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
-use wk_common::analyzer::{analyze_with_version, AnalysisResult};
-use wk_common::conflicts_db::load_rules;
-use wk_common::pe_scan::detect_wa_version;
+use wk_common::analyzer::{analyze_with_version, append_wormkitds_finding, AnalysisResult};
+use wk_common::conflicts_db::{is_version_incompatible, load_rules};
+use wk_common::pe_scan::{detect_wa_version, detect_wormkitds, WormKitDsStatus};
 use wk_common::profiles::{ManagerConfig, META_DIR_NAME};
 use wk_common::protocol::{ProbeEvent, ProbeMode, ProbeReport};
 
@@ -62,6 +62,39 @@ fn unblock_named_pipe(pipe_name: &str) {
         if h != INVALID_HANDLE_VALUE {
             CloseHandle(h);
         }
+    }
+}
+
+/// Appends `/nowk` to a WA command-line argument string if not already present.
+/// WormKitDS (`dsound.dll`) recognizes `/nowk` to skip loading `wk*.dll` in `DllMain`
+/// and blanks the flag out in-place before `WA.exe` parses its command line.
+pub fn append_nowk_arg(extra_args: &str) -> String {
+    let trimmed = extra_args.trim();
+    let already_has = trimmed
+        .split_whitespace()
+        .any(|tok| tok.eq_ignore_ascii_case("/nowk"));
+    if already_has {
+        trimmed.to_string()
+    } else if trimmed.is_empty() {
+        "/nowk".to_string()
+    } else {
+        format!("{} /nowk", trimmed)
+    }
+}
+
+/// If legacy WormKitDS (`dsound.dll`) is detected in `wa_dir` AND `WA.exe` has native
+/// WormKit loading (`>= 3.8.0.0`, or unknown version such as synthetic test harnesses),
+/// appends `/nowk` to `extra_args` so WormKitDS does not double-load or bypass filtering.
+/// On WA `< 3.8` (e.g. 3.6.31 / 3.7.2.1), WormKitDS is the only loader, so `/nowk` is NOT added.
+/// Returns `(effective_args, wormkitds_suppressed)`.
+pub fn append_nowk_if_wormkitds(wa_dir: &Path, extra_args: &str) -> (String, bool) {
+    let has_native_wk = detect_wa_version(wa_dir)
+        .map(|v| (v.major, v.minor) >= (3, 8))
+        .unwrap_or(true);
+    if has_native_wk && detect_wormkitds(wa_dir) == WormKitDsStatus::WormKitDs {
+        (append_nowk_arg(extra_args), true)
+    } else {
+        (extra_args.trim().to_string(), false)
     }
 }
 
@@ -196,10 +229,11 @@ pub fn launch_wa_with_monitor(
         env_overrides.push(("WKEX_WATCHDOG_LOG", log.to_string_lossy().into_owned()));
     }
 
+    let (effective_args, _) = append_nowk_if_wormkitds(wa_dir, extra_args);
     let (hproc, hthread, pid) = spawn_suspended_and_inject(
         &wa_exe,
         wa_dir,
-        extra_args,
+        &effective_args,
         &dll_path,
         &env_overrides,
     )?;
@@ -296,10 +330,14 @@ where
         events
     });
 
+    let (effective_args, wkds_suppressed) = append_nowk_if_wormkitds(wa_dir, "");
+    if wkds_suppressed {
+        on_status("WormKitDS (dsound.dll) detected - passing /nowk to isolate probe.");
+    }
     let (hproc, hthread, _child_pid) = match spawn_suspended_and_inject(
         wa_exe,
         wa_dir,
-        "",
+        &effective_args,
         &dll_path,
         &env_overrides,
     ) {
@@ -372,7 +410,7 @@ where
             }
             ProbeEvent::FrontendOverridden { trigger, .. } => {
                 on_status(&format!(
-                    "Frontend overridden ({}) — waiting for async hooks...",
+                    "Frontend overridden ({}) - waiting for async hooks...",
                     trigger
                 ));
                 override_trigger = Some(trigger);
@@ -393,20 +431,22 @@ where
         return Ok(rep);
     }
 
-    // If the probe process died with a fatal NTSTATUS crash code before emitting Crash/FinalReport
-    // (e.g. __fastfail / stack overflow / CRT abort during DllMain), attribute it to the module
-    // that was loading when the process terminated!
-    let is_fatal_exit = matches!(
-        exit_code,
-        0xC0000005 | 0xC000001D | 0xC0000094 | 0xC00000FD | 0xC0000096 | 0xC0000409
-    );
-    if crash_fallback.is_none() && is_fatal_exit {
+    // If the probe process died or timed out BEFORE emitting FinalReport, NEVER let it silently
+    // report Clean/OK! Always attach a CrashRecord attributed to the loading/isolated module.
+    if crash_fallback.is_none() {
+        let code = if timed_out {
+            0x0000_0102 // WAIT_TIMEOUT (e.g. modal MessageBox or deadlock during probe)
+        } else if exit_code != 0 {
+            exit_code
+        } else {
+            0xE000_0001 // Premature probe exit without FinalReport
+        };
         let culprit = last_loading_mod
             .clone()
             .or_else(|| isolated_module.map(|s| s.to_string()))
-            .unwrap_or_else(|| "<unknown>".into());
+            .unwrap_or_else(|| "WA.exe (probe crashed)".into());
         crash_fallback = Some(wk_common::protocol::CrashRecord {
-            exception_code: exit_code,
+            exception_code: code,
             exception_addr: 0,
             faulting_module: culprit.clone(),
             faulting_rva: 0,
@@ -462,6 +502,26 @@ where
     }
     let dll_path = resolve_probe_dll(wa_dir).map_err(|e| e.to_string())?;
     let rules = load_rules(wa_dir);
+    let wa_ver = detect_wa_version(wa_dir);
+
+    // Skip modules known to be incompatible with this WA version during the live replay probe
+    // so they cannot crash or pop modal dialogs and ruin the test for healthy modules.
+    let mut probe_modules = Vec::new();
+    let mut skipped_old = Vec::new();
+    for m in enabled_modules {
+        if is_version_incompatible(m, wa_ver) {
+            skipped_old.push(m.clone());
+        } else {
+            probe_modules.push(m.clone());
+        }
+    }
+    if !skipped_old.is_empty() {
+        on_status(&format!(
+            "Skipping {} version-incompatible module(s) during replay probe: {}",
+            skipped_old.len(),
+            skipped_old.join(", ")
+        ));
+    }
 
     let seq = PIPE_SEQ.fetch_add(1, Ordering::Relaxed);
     let pid = unsafe { GetCurrentProcessId() };
@@ -497,10 +557,10 @@ where
         ("WKEX_MODE", "replay_probe".to_string()),
         ("WKEX_PIPE", pipe_name.clone()),
         ("WKEX_MAX_WAIT_MS", max_wait_ms.to_string()),
-        ("WKEX_ALLOW_LIST", enabled_modules.join(";")),
+        ("WKEX_ALLOW_LIST", probe_modules.join(";")),
     ];
-    if enabled_modules.len() > 1 {
-        env_overrides.push(("WKEX_LOAD_ORDER", enabled_modules.join(";")));
+    if probe_modules.len() > 1 {
+        env_overrides.push(("WKEX_LOAD_ORDER", probe_modules.join(";")));
     }
     if !fast_forward {
         env_overrides.push(("WKEX_REPLAY_LOG", replay_log.to_string_lossy().into_owned()));
@@ -548,10 +608,14 @@ where
     } else {
         format!("/getlog \"{}\"", replay_path.display())
     };
+    let (effective_args, wkds_suppressed) = append_nowk_if_wormkitds(wa_dir, &extra_args);
+    if wkds_suppressed {
+        on_status("WormKitDS (dsound.dll) detected - passing /nowk to isolate replay probe.");
+    }
     let (hproc, hthread, _child_pid) = match spawn_suspended_and_inject(
         wa_exe,
         wa_dir,
-        &extra_args,
+        &effective_args,
         &dll_path,
         &env_overrides,
     ) {
@@ -570,7 +634,9 @@ where
 
     let mut final_report: Option<ProbeReport> = None;
     let mut loaded_fallback = Vec::new();
+    let mut last_loading_mod: Option<String> = None;
     let mut crash_fallback = None;
+    let mut timed_out = false;
 
     let hard_timeout = Duration::from_millis(max_wait_ms.saturating_add(6000));
     let start = Instant::now();
@@ -578,8 +644,18 @@ where
         while let Ok(ev) = ev_rx.try_recv() {
             match ev {
                 ProbeEvent::Status { message, .. } => on_status(&message),
+                ProbeEvent::ModuleLoading { name, .. } => {
+                    last_loading_mod = Some(name);
+                }
                 ProbeEvent::ModuleLoaded { module } => {
                     on_status(&format!("In-game probe loaded {}...", module.name));
+                    if last_loading_mod
+                        .as_deref()
+                        .map(|l| l.eq_ignore_ascii_case(&module.name))
+                        .unwrap_or(false)
+                    {
+                        last_loading_mod = None;
+                    }
                     loaded_fallback.push(module);
                 }
                 ProbeEvent::Crash { crash } => crash_fallback = Some(crash),
@@ -592,6 +668,7 @@ where
             break;
         }
         if start.elapsed() >= hard_timeout {
+            timed_out = true;
             unsafe {
                 TerminateProcess(hproc, 1);
                 WaitForSingleObject(hproc, 1000);
@@ -599,35 +676,72 @@ where
             break;
         }
     }
-    unsafe { CloseHandle(hproc) };
+    let mut exit_code: u32 = 0;
+    unsafe {
+        GetExitCodeProcess(hproc, &mut exit_code);
+        CloseHandle(hproc);
+    }
     unblock_named_pipe(&pipe_name);
     let _ = reader_handle.join();
 
     while let Ok(ev) = ev_rx.try_recv() {
         match ev {
             ProbeEvent::Status { message, .. } => on_status(&message),
-            ProbeEvent::ModuleLoaded { module } => loaded_fallback.push(module),
+            ProbeEvent::ModuleLoading { name, .. } => last_loading_mod = Some(name),
+            ProbeEvent::ModuleLoaded { module } => {
+                if last_loading_mod
+                    .as_deref()
+                    .map(|l| l.eq_ignore_ascii_case(&module.name))
+                    .unwrap_or(false)
+                {
+                    last_loading_mod = None;
+                }
+                loaded_fallback.push(module);
+            }
             ProbeEvent::Crash { crash } => crash_fallback = Some(crash),
             ProbeEvent::FinalReport { report } => final_report = Some(report),
             _ => {}
         }
     }
 
-    let rep = final_report.unwrap_or_else(|| ProbeReport {
-        wa_path: wa_exe.to_string_lossy().into_owned(),
-        duration_ms: start.elapsed().as_millis() as u64,
-        loaded_modules: loaded_fallback,
-        crash: crash_fallback,
-        ..Default::default()
+    let rep = final_report.unwrap_or_else(|| {
+        if crash_fallback.is_none() {
+            let code = if timed_out {
+                0x0000_0102
+            } else if exit_code != 0 {
+                exit_code
+            } else {
+                0xE000_0001
+            };
+            let culprit = last_loading_mod
+                .clone()
+                .unwrap_or_else(|| "WA.exe (replay probe crashed)".into());
+            crash_fallback = Some(wk_common::protocol::CrashRecord {
+                exception_code: code,
+                exception_addr: 0,
+                faulting_module: culprit.clone(),
+                faulting_rva: 0,
+                last_loading_module: last_loading_mod,
+                stack_modules: vec![culprit],
+            });
+        }
+        ProbeReport {
+            wa_path: wa_exe.to_string_lossy().into_owned(),
+            duration_ms: start.elapsed().as_millis() as u64,
+            loaded_modules: loaded_fallback,
+            crash: crash_fallback,
+            ..Default::default()
+        }
     });
-    let wa_ver = detect_wa_version(wa_dir);
-    Ok(analyze_with_version(
+    let mut result = analyze_with_version(
         enabled_modules,
         wa_ver,
         &rules,
         Some(&rep),
         &[],
-    ))
+    );
+    append_wormkitds_finding(&mut result, detect_wormkitds(wa_dir), wa_ver);
+    Ok(result)
 }
 
 /// Runs a complete diagnosis (combined probe + optional isolated per-module deep scan)
@@ -644,13 +758,33 @@ where
     F: FnMut(&str),
 {
     let rules = load_rules(wa_dir);
+    let wa_ver = detect_wa_version(wa_dir);
 
-    // 1. Combined probe with all enabled modules (consistent timings across GUI & CLI!)
-    let (comb_q, comb_max) = effective_probe_timings(enabled_modules, cfg, false);
+    // Exclude modules known to be incompatible with this WA.exe version from live probing
+    // so they cannot crash or hang the probe; they are still flagged by analyze_with_version.
+    let mut probe_modules = Vec::new();
+    let mut skipped_old = Vec::new();
+    for m in enabled_modules {
+        if is_version_incompatible(m, wa_ver) {
+            skipped_old.push(m.clone());
+        } else {
+            probe_modules.push(m.clone());
+        }
+    }
+    if !skipped_old.is_empty() {
+        on_status(&format!(
+            "Skipping {} version-incompatible module(s) during probe: {}",
+            skipped_old.len(),
+            skipped_old.join(", ")
+        ));
+    }
+
+    // 1. Combined probe with all version-compatible enabled modules
+    let (comb_q, comb_max) = effective_probe_timings(&probe_modules, cfg, false);
     let combined = run_single_probe(
         wa_exe,
         wa_dir,
-        Some(enabled_modules),
+        Some(&probe_modules),
         None,
         comb_q,
         comb_max,
@@ -660,12 +794,12 @@ where
     // 2. Deep Dev Scan (or auto-isolate if combined crashed!)
     let mut isolated_reports = Vec::new();
     let should_isolate = deep_scan || combined.crash.is_some();
-    if should_isolate && enabled_modules.len() > 1 {
-        for (idx, m) in enabled_modules.iter().enumerate() {
+    if should_isolate && probe_modules.len() > 1 {
+        for (idx, m) in probe_modules.iter().enumerate() {
             on_status(&format!(
                 "Deep scan [{}/{}]: probing {} in isolation...",
                 idx + 1,
-                enabled_modules.len(),
+                probe_modules.len(),
                 m
             ));
             let single = [m.clone()];
@@ -684,14 +818,14 @@ where
         }
     }
 
-    let wa_ver = detect_wa_version(wa_dir);
-    let result = analyze_with_version(
+    let mut result = analyze_with_version(
         enabled_modules,
         wa_ver,
         &rules,
         Some(&combined),
         &isolated_reports,
     );
+    append_wormkitds_finding(&mut result, detect_wormkitds(wa_dir), wa_ver);
     Ok(result)
 }
 
@@ -823,6 +957,7 @@ fn spawn_suspended_and_inject(
     }
 }
 
+#[allow(dead_code)]
 pub fn default_watchdog_log_path(wa_dir: &Path) -> PathBuf {
     wa_dir.join(META_DIR_NAME).join("last_session.jsonl")
 }
@@ -864,5 +999,20 @@ fn collect_wagames(dir: &Path, depth: usize, out: &mut Vec<(PathBuf, u64)>) {
         } else if p.is_dir() && depth > 0 {
             collect_wagames(&p, depth - 1, out);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn append_nowk_arg_handles_empty_existing_and_extra() {
+        assert_eq!(append_nowk_arg(""), "/nowk");
+        assert_eq!(append_nowk_arg("   "), "/nowk");
+        assert_eq!(append_nowk_arg("/nointro"), "/nointro /nowk");
+        assert_eq!(append_nowk_arg("/playat \"a.WAgame\" 999 /nointro"), "/playat \"a.WAgame\" 999 /nointro /nowk");
+        assert_eq!(append_nowk_arg("/nowk"), "/nowk");
+        assert_eq!(append_nowk_arg("/nointro /NOWK"), "/nointro /NOWK");
     }
 }

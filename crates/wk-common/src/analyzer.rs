@@ -1,7 +1,7 @@
 //! 4-tier conflict analyzer + developer Markdown/JSON report exporter.
 
 use crate::conflicts_db::{check_module_version, KnownConflictRule, KnownSeverity};
-use crate::pe_scan::WaVersion;
+use crate::pe_scan::{WaVersion, WormKitDsStatus};
 use crate::protocol::{PatchKind, PatchRecord, ProbeReport};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -557,7 +557,7 @@ pub fn format_markdown_report(analysis: &AnalysisResult) -> String {
                 ConflictSeverity::Warning => "WARNING",
                 ConflictSeverity::Clean => "OK",
             };
-            md.push_str(&format!("- **[{}] {}** — {}\n  - {}\n", tag, f.category, f.summary, f.detail));
+            md.push_str(&format!("- **[{}] {}** - {}\n  - {}\n", tag, f.category, f.summary, f.detail));
         }
         md.push('\n');
     }
@@ -578,6 +578,40 @@ pub fn format_markdown_report(analysis: &AnalysisResult) -> String {
     }
 
     md
+}
+
+/// Appends a Warning finding if the legacy WormKitDS (`dsound.dll`) proxy loader is detected
+/// in the WA directory. Idempotent (never duplicates an existing WormKitDS finding).
+pub fn append_wormkitds_finding(
+    res: &mut AnalysisResult,
+    status: WormKitDsStatus,
+    wa_version: Option<WaVersion>,
+) {
+    const CATEGORY: &str = "Legacy Loader (WormKitDS)";
+    if status != WormKitDsStatus::WormKitDs {
+        return;
+    }
+    if res.findings.iter().any(|f| f.category == CATEGORY) {
+        return;
+    }
+    let is_native_wk_wa = wa_version
+        .map(|v| (v.major, v.minor) >= (3, 8))
+        .unwrap_or(false);
+    let recommendation = if is_native_wk_wa {
+        "WA 3.8+ has built-in WormKit loading (LoadWormKitModules=1). Probes automatically pass /nowk to suppress dsound.dll, but you should remove or rename dsound.dll (e.g. to dsound.dll.disabled) to avoid double-loading, DllMain loader-lock issues, and modal error dialogs."
+    } else {
+        "WormKitDS loads wk*.dll inside DllMain (OS loader lock) and can pop modal error dialogs. It is required on WA < 3.8 (which lacks native LoadWormKitModules), so probes keep it active on older WA; if you upgrade to WA 3.8+, remove or rename dsound.dll."
+    };
+    res.findings.push(ConflictFinding {
+        severity: ConflictSeverity::Warning,
+        category: CATEGORY.into(),
+        modules: vec!["dsound.dll".into()],
+        target: Some("dsound.dll".into()),
+        rva: None,
+        summary: "Legacy WormKitDS (dsound.dll) detected in WA folder".into(),
+        detail: recommendation.into(),
+        suggest_disable: None,
+    });
 }
 
 #[cfg(test)]
@@ -776,5 +810,24 @@ mod tests {
         let res = analyze(&mods, &[], Some(&combined), &[]);
         assert_eq!(res.status_for("wkAsync.dll"), ConflictSeverity::Crash);
         assert_eq!(res.status_for("wkInnocent.dll"), ConflictSeverity::Clean);
+    }
+
+    #[test]
+    fn wormkitds_finding_added_once_only_when_detected() {
+        let mut res = analyze(&["wkLua.dll".into()], &[], None, &[]);
+        append_wormkitds_finding(&mut res, WormKitDsStatus::NotPresent, Some(WaVersion::new(3, 8, 1, 0)));
+        append_wormkitds_finding(&mut res, WormKitDsStatus::OtherProxy, Some(WaVersion::new(3, 8, 1, 0)));
+        assert_eq!(res.worst_severity(), ConflictSeverity::Clean);
+
+        append_wormkitds_finding(&mut res, WormKitDsStatus::WormKitDs, Some(WaVersion::new(3, 8, 1, 0)));
+        append_wormkitds_finding(&mut res, WormKitDsStatus::WormKitDs, Some(WaVersion::new(3, 8, 1, 0)));
+        assert_eq!(res.worst_severity(), ConflictSeverity::Warning);
+        assert_eq!(
+            res.findings
+                .iter()
+                .filter(|f| f.category == "Legacy Loader (WormKitDS)")
+                .count(),
+            1
+        );
     }
 }

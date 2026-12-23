@@ -311,3 +311,108 @@ fn read_cstr(b: &[u8], off: usize, max: usize) -> Option<String> {
     let nul = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
     std::str::from_utf8(&slice[..nul]).ok().map(|s| s.to_string())
 }
+
+/// Detection result for a local `dsound.dll` inside the WA directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WormKitDsStatus {
+    /// No `dsound.dll` present in the WA directory.
+    NotPresent,
+    /// `dsound.dll` is present and matches WormKitDS signatures (`wk*.dll` loader).
+    WormKitDs,
+    /// `dsound.dll` is present but does not appear to be WormKitDS (e.g. DSOAL / audio wrapper).
+    OtherProxy,
+}
+
+/// Checks whether `<wa_dir>\dsound.dll` exists and looks like the legacy WormKitDS proxy loader.
+pub fn detect_wormkitds(wa_dir: &Path) -> WormKitDsStatus {
+    let path = wa_dir.join("dsound.dll");
+    let Ok(bytes) = fs::read(&path) else {
+        return WormKitDsStatus::NotPresent;
+    };
+    classify_dsound_bytes(&bytes)
+}
+
+/// Classifies raw `dsound.dll` bytes as `WormKitDs` vs `OtherProxy`.
+pub fn classify_dsound_bytes(bytes: &[u8]) -> WormKitDsStatus {
+    let mut info = PeStaticInfo::default();
+    inspect_pe_bytes(bytes, &mut info);
+    if !info.is_valid_pe || !info.is_x86_32 || !info.is_dll {
+        return WormKitDsStatus::OtherProxy;
+    }
+
+    let has_wk_glob = contains_ascii_or_utf16_ci(bytes, b"wk*.dll");
+    let has_wkds_marker = contains_ascii_or_utf16_ci(bytes, b"wormkitds")
+        || contains_ascii_or_utf16_ci(bytes, b"/nowk")
+        || contains_ascii_or_utf16_ci(bytes, b"wkpathoverride.dll")
+        || contains_ascii_or_utf16_ci(bytes, b"/handlecrash")
+        || contains_ascii_or_utf16_ci(bytes, b"directsoundcreate");
+
+    if has_wk_glob && has_wkds_marker {
+        WormKitDsStatus::WormKitDs
+    } else {
+        WormKitDsStatus::OtherProxy
+    }
+}
+
+fn contains_ascii_or_utf16_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    if needle_lower.is_empty() || haystack.len() < needle_lower.len() {
+        return false;
+    }
+    // ASCII case-insensitive scan
+    if haystack
+        .windows(needle_lower.len())
+        .any(|w| w.iter().zip(needle_lower).all(|(&a, &b)| a.to_ascii_lowercase() == b))
+    {
+        return true;
+    }
+    // UTF-16LE case-insensitive scan (ASCII subset)
+    let utf16_len = needle_lower.len() * 2;
+    if haystack.len() < utf16_len {
+        return false;
+    }
+    haystack.windows(utf16_len).any(|w| {
+        needle_lower
+            .iter()
+            .enumerate()
+            .all(|(i, &b)| w[i * 2].to_ascii_lowercase() == b && w[i * 2 + 1] == 0)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_minimal_x86_dll(payload: &[u8]) -> Vec<u8> {
+        let mut buf = vec![0u8; 0x100];
+        buf[0..2].copy_from_slice(b"MZ");
+        buf[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        buf[0x80..0x84].copy_from_slice(b"PE\0\0");
+        // Machine = IMAGE_FILE_MACHINE_I386 (0x014C)
+        buf[0x84..0x86].copy_from_slice(&0x014Cu16.to_le_bytes());
+        // Characteristics = IMAGE_FILE_DLL (0x2000)
+        buf[0x96..0x98].copy_from_slice(&0x2000u16.to_le_bytes());
+        buf.extend_from_slice(payload);
+        buf
+    }
+
+    #[test]
+    fn detects_wormkitds_ascii_and_utf16() {
+        let wkds = make_minimal_x86_dll(b"WormKitDS Error\0/nowk\0wk*.dll\0");
+        assert_eq!(classify_dsound_bytes(&wkds), WormKitDsStatus::WormKitDs);
+
+        let mut utf16_payload = Vec::new();
+        for &b in b"wk*.dll\0/nowk\0" {
+            utf16_payload.push(b);
+            utf16_payload.push(0);
+        }
+        let wkds_u16 = make_minimal_x86_dll(&utf16_payload);
+        assert_eq!(classify_dsound_bytes(&wkds_u16), WormKitDsStatus::WormKitDs);
+    }
+
+    #[test]
+    fn ignores_non_wormkitds_dsound_proxy() {
+        let dsoal = make_minimal_x86_dll(b"DirectSoundCreate\0OpenAL Soft DSOAL\0");
+        assert_eq!(classify_dsound_bytes(&dsoal), WormKitDsStatus::OtherProxy);
+        assert_eq!(classify_dsound_bytes(b"not a pe"), WormKitDsStatus::OtherProxy);
+    }
+}

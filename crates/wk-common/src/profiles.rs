@@ -8,6 +8,44 @@ use std::path::{Path, PathBuf};
 
 pub const DISABLED_DIR_NAME: &str = "WormKit_Disabled";
 pub const META_DIR_NAME: &str = ".wkmanager";
+pub const WA_INI_PROFILES_DIR: &str = "wa_ini_profiles";
+
+/// Converts a profile name into a safe, collision-free lowercase filename slug.
+pub fn profile_ini_slug(name: &str) -> String {
+    let mut out = String::new();
+    let mut prev_us = false;
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_us = false;
+        } else if !prev_us && !out.is_empty() {
+            out.push('_');
+            prev_us = true;
+        }
+    }
+    let trimmed = out.trim_end_matches('_');
+    let base = if trimmed.is_empty() {
+        "default"
+    } else {
+        trimmed
+    };
+    // Deterministic 32-bit FNV-1a hash of lowercased full name prevents collisions
+    // between names like "My Profile", "My-Profile", "my_profile", or non-ASCII names.
+    let mut hash: u32 = 0x811c_9dc5;
+    for b in name.to_lowercase().as_bytes() {
+        hash ^= *b as u32;
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    format!("{}_{:08x}", base, hash)
+}
+
+/// Returns the stored `WA.ini` path for a specific profile under `.wkmanager\wa_ini_profiles\`.
+pub fn profile_wa_ini_path(wa_dir: &Path, profile_name: &str) -> PathBuf {
+    wa_dir
+        .join(META_DIR_NAME)
+        .join(WA_INI_PROFILES_DIR)
+        .join(format!("{}.ini", profile_ini_slug(profile_name)))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LaunchBackend {
@@ -54,6 +92,10 @@ pub struct ManagerConfig {
     pub ui_mode: UiMode,
     pub launch_backend: LaunchBackend,
     pub enable_watchdog: bool,
+    #[serde(default = "default_true")]
+    pub wormkit_enabled: bool,
+    #[serde(default)]
+    pub private_cfg_enabled: bool,
     pub auto_fix_load_wormkit: bool,
     pub disable_stale_wormbench_100: bool,
     #[serde(default = "default_true")]
@@ -80,6 +122,8 @@ impl Default for ManagerConfig {
             ui_mode: UiMode::Simple,
             launch_backend: LaunchBackend::StandardStaging,
             enable_watchdog: false,
+            wormkit_enabled: true,
+            private_cfg_enabled: false,
             auto_fix_load_wormkit: true,
             disable_stale_wormbench_100: false,
             replay_fast_forward: true,
@@ -451,5 +495,25 @@ mod tests {
         }"#;
         let prof: Profile = serde_json::from_str(raw).unwrap();
         assert!(prof.load_order.is_empty());
+    }
+
+    #[test]
+    fn profile_ini_slug_avoids_collisions() {
+        let a = profile_ini_slug("My Profile");
+        let b = profile_ini_slug("My-Profile");
+        let c = profile_ini_slug("my_profile");
+        let d = profile_ini_slug("My Profile");
+        assert_eq!(a, d);
+        assert_ne!(a, b);
+        assert_ne!(a, c);
+        assert_ne!(b, c);
+
+        let jp = profile_ini_slug("日本");
+        let kr = profile_ini_slug("한국");
+        assert!(jp.starts_with("default_"));
+        assert!(kr.starts_with("default_"));
+        assert_ne!(jp, kr);
+
+        assert!(a.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_'));
     }
 }

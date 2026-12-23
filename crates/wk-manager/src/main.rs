@@ -93,7 +93,7 @@ fn main() {
 fn run_cli(args: &[String]) -> i32 {
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!(
-            "WormKitExtreme — WormKit Manager & Hook Conflict Analyzer\n\
+            "WormKitExtreme - WormKit Manager & Hook Conflict Analyzer\n\
              Usage:\n  \
                WormKitExtreme.exe [--wa-dir <dir>]        Launch Win32 GUI\n  \
                WormKitExtreme.exe --analyze [options]     Run headless Frontend-Override Diagnosis\n  \

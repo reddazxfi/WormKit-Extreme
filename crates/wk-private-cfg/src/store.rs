@@ -216,15 +216,27 @@ struct AdvapiReader {
 }
 
 unsafe fn seed_from_real_hkcu() -> Option<RegTree> {
-    let mod_name = to_wide_str("advapi32.dll");
-    let hmod = GetModuleHandleW(mod_name.as_ptr());
-    if hmod.is_null() {
-        return None;
+    let (mut open_p, mut enum_val_p, mut enum_key_p, mut close_p) =
+        crate::hooks::orig_advapi_for_seed();
+    if open_p == 0 || enum_val_p == 0 || enum_key_p == 0 || close_p == 0 {
+        let mod_name = to_wide_str("advapi32.dll");
+        let hmod = GetModuleHandleW(mod_name.as_ptr());
+        if hmod.is_null() {
+            return None;
+        }
+        if open_p == 0 {
+            open_p = GetProcAddress(hmod, b"RegOpenKeyExW\0".as_ptr())? as usize;
+        }
+        if enum_val_p == 0 {
+            enum_val_p = GetProcAddress(hmod, b"RegEnumValueW\0".as_ptr())? as usize;
+        }
+        if enum_key_p == 0 {
+            enum_key_p = GetProcAddress(hmod, b"RegEnumKeyExW\0".as_ptr())? as usize;
+        }
+        if close_p == 0 {
+            close_p = GetProcAddress(hmod, b"RegCloseKey\0".as_ptr())? as usize;
+        }
     }
-    let open_p = GetProcAddress(hmod, b"RegOpenKeyExW\0".as_ptr())?;
-    let enum_val_p = GetProcAddress(hmod, b"RegEnumValueW\0".as_ptr())?;
-    let enum_key_p = GetProcAddress(hmod, b"RegEnumKeyExW\0".as_ptr())?;
-    let close_p = GetProcAddress(hmod, b"RegCloseKey\0".as_ptr())?;
 
     let api = AdvapiReader {
         open_w: core::mem::transmute(open_p),

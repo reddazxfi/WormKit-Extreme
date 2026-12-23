@@ -14,14 +14,15 @@
 
 mod dsound_proxy;
 mod handles;
+mod hook_x86;
 mod hooks;
 mod iat;
 mod store;
 
 /// Signature embedded in the binary so WormKit Extreme can distinguish its own
 /// `dsound.dll` proxy from third-party `dsound.dll` wrappers (e.g. DSOAL, WormKitDS).
-#[used]
-static WK_EX_PRIVATE_CFG_MARKER: &[u8; 34] = b"WK_EX_PRIVATE_CFG_DSOUND_PROXY_V1\0";
+#[no_mangle]
+pub static WK_EX_PRIVATE_CFG_MARKER: [u8; 34] = *b"WK_EX_PRIVATE_CFG_DSOUND_PROXY_V1\0";
 
 use core::ffi::c_void;
 use core::ptr;
@@ -52,10 +53,14 @@ pub unsafe extern "system" fn DllMain(
 ) -> BOOL {
     match reason {
         DLL_PROCESS_ATTACH => {
+            // Volatile read prevents MSVC /OPT:REF from stripping WK_EX_PRIVATE_CFG_MARKER.
+            let _ = ptr::read_volatile(WK_EX_PRIVATE_CFG_MARKER.as_ptr());
             DisableThreadLibraryCalls(hinst);
             store::set_wa_ini_path(resolve_wa_ini_path());
-            let specs = hooks::hook_specs();
-            iat::patch_main_module_advapi32(&specs);
+            if hooks::install_advapi32_inline_hooks() == 0 {
+                let adv_specs = hooks::hook_specs();
+                iat::patch_main_module_iat(b"advapi32.dll", &adv_specs);
+            }
         }
         DLL_PROCESS_DETACH => {
             store::flush_on_detach();

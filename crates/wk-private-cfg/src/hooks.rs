@@ -6,6 +6,7 @@
 #![allow(non_snake_case)]
 
 use crate::handles::{has_tracked_ancestors, is_fake_hkey};
+use crate::hook_x86::install_detour;
 use crate::iat::IatHookSpec;
 use crate::store::store;
 use core::ffi::c_void;
@@ -18,6 +19,7 @@ use windows_sys::Win32::Foundation::{
     ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_OUTOFMEMORY, ERROR_SUCCESS, FILETIME,
 };
 use windows_sys::Win32::Globalization::{MultiByteToWideChar, WideCharToMultiByte, CP_ACP};
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, REG_BINARY, REG_CREATED_NEW_KEY, REG_DWORD, REG_EXPAND_SZ,
     REG_OPENED_EXISTING_KEY, REG_SZ,
@@ -59,6 +61,70 @@ static ORIG_REG_ENUM_KEY_EX_A: AtomicUsize = AtomicUsize::new(0);
 static ORIG_REG_ENUM_KEY_EX_W: AtomicUsize = AtomicUsize::new(0);
 static ORIG_REG_QUERY_INFO_KEY_A: AtomicUsize = AtomicUsize::new(0);
 static ORIG_REG_QUERY_INFO_KEY_W: AtomicUsize = AtomicUsize::new(0);
+
+/// Returns saved unhooked trampolines for `(RegOpenKeyExW, RegEnumValueW, RegEnumKeyExW, RegCloseKey)`
+/// so one-time `WA.ini` seeding from real HKCU never recurses into our hooks.
+pub fn orig_advapi_for_seed() -> (usize, usize, usize, usize) {
+    (
+        ORIG_REG_OPEN_KEY_EX_W.load(Ordering::Acquire),
+        ORIG_REG_ENUM_VALUE_W.load(Ordering::Acquire),
+        ORIG_REG_ENUM_KEY_EX_W.load(Ordering::Acquire),
+        ORIG_REG_CLOSE_KEY.load(Ordering::Acquire),
+    )
+}
+
+/// Installs inline x86 detours on all exported `ADVAPI32.dll` `Reg*` functions so
+/// `WA.exe` AND every WormKit DLL (including `wkSuperFrontend.dll` during its own
+/// `DllMain`) read/write `WA.ini` seamlessly.
+pub unsafe fn install_advapi32_inline_hooks() -> usize {
+    let mod_w: [u16; 13] = [
+        b'a' as u16, b'd' as u16, b'v' as u16, b'a' as u16, b'p' as u16, b'i' as u16,
+        b'3' as u16, b'2' as u16, b'.' as u16, b'd' as u16, b'l' as u16, b'l' as u16, 0,
+    ];
+    let hmod = GetModuleHandleW(mod_w.as_ptr());
+    if hmod.is_null() {
+        return 0;
+    }
+
+    let specs = hook_specs();
+    let mut hooked_addrs = [0usize; 32];
+    let mut hooked_count = 0usize;
+
+    for spec in &specs {
+        let mut name_buf = [0u8; 40];
+        let nb = spec.fn_name.as_bytes();
+        if nb.len() >= name_buf.len() {
+            continue;
+        }
+        name_buf[..nb.len()].copy_from_slice(nb);
+        name_buf[nb.len()] = 0;
+
+        let Some(proc_fn) = GetProcAddress(hmod, name_buf.as_ptr()) else {
+            continue;
+        };
+        let target_addr = proc_fn as usize;
+        if target_addr == 0 || hooked_addrs[..hooked_count].contains(&target_addr) {
+            continue;
+        }
+
+        let mut tramp_opt: Option<usize> = None;
+        if install_detour::<usize>(
+            target_addr as *mut u8,
+            spec.detour as *const u8,
+            &mut tramp_opt,
+            None,
+        ) {
+            if let Some(tramp) = tramp_opt {
+                spec.orig_slot.store(tramp, Ordering::Release);
+                if hooked_count < hooked_addrs.len() {
+                    hooked_addrs[hooked_count] = target_addr;
+                }
+                hooked_count += 1;
+            }
+        }
+    }
+    hooked_count
+}
 
 pub fn hook_specs() -> [IatHookSpec; 30] {
     [

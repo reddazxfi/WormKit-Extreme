@@ -9,6 +9,7 @@ use wk_common::profiles::{BUILTIN_PRIVATE_CFG_DLL, DISABLED_DIR_NAME, META_DIR_N
 
 const PRIVATE_CFG_DSOUND_NAME: &str = "dsound.dll";
 const PRIVATE_CFG_MARKER: &[u8] = b"WK_EX_PRIVATE_CFG_DSOUND_PROXY_V1";
+const PRIVATE_CFG_LEGACY_MARKER: &[u8] = b"WormKit Extreme (wkExPrivateCfg.dll)";
 
 #[cfg(has_embedded_probe_dll)]
 static EMBEDDED_DLL: &[u8] = include_bytes!(env!("WK_EMBED_PROBE_DLL"));
@@ -75,6 +76,9 @@ pub fn is_our_private_cfg_dsound(path: &Path) -> bool {
     bytes
         .windows(PRIVATE_CFG_MARKER.len())
         .any(|w| w == PRIVATE_CFG_MARKER)
+        || bytes
+            .windows(PRIVATE_CFG_LEGACY_MARKER.len())
+            .any(|w| w == PRIVATE_CFG_LEGACY_MARKER)
 }
 
 /// Deploys `wkExPrivateCfg` as `<wa_dir>\dsound.dll` (pre-WinMain static-import proxy)

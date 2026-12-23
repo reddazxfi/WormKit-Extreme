@@ -1,5 +1,5 @@
-//! Safe 32-bit PE Import Address Table (IAT) patcher targeting only the main
-//! executable (`WA.exe`) for `ADVAPI32.dll` Registry imports.
+//! Safe 32-bit PE Import Address Table (IAT) patcher targeting `WA.exe` and
+//! WormKit `wk*.dll` modules loaded by `WA.exe`.
 //!
 //! Does not touch `kernelbase.dll`, does not decode x86 instructions, and does
 //! not modify `.text` code pages.
@@ -27,13 +27,21 @@ struct ImageImportDescriptor {
     first_thunk: u32,
 }
 
-/// Walks `WA.exe`'s 32-bit PE import directory and patches matching `ADVAPI32.dll`
-/// IAT entries, storing each original function pointer in `orig_slot`.
-///
-/// Safe to call inside `DllMain(DLL_PROCESS_ATTACH)` — performs no I/O, no
-/// `LoadLibrary`, and no heap allocations.
-pub unsafe fn patch_main_module_advapi32(specs: &[IatHookSpec]) -> usize {
+/// Patches matching imports from `target_dll_lower` (e.g. `b"advapi32.dll"` or
+/// `b"kernel32.dll"`) in `WA.exe`'s IAT.
+pub unsafe fn patch_main_module_iat(target_dll_lower: &[u8], specs: &[IatHookSpec]) -> usize {
     let base = GetModuleHandleW(ptr::null()) as *const u8;
+    patch_module_iat(base, target_dll_lower, specs)
+}
+
+/// Walks a 32-bit PE module's import directory and patches matching IAT entries
+/// for `target_dll_lower`, storing each original function pointer in `orig_slot`
+/// (first writer wins so `WA.exe`'s original pointers stay intact).
+pub unsafe fn patch_module_iat(
+    base: *const u8,
+    target_dll_lower: &[u8],
+    specs: &[IatHookSpec],
+) -> usize {
     if base.is_null() {
         return 0;
     }
@@ -77,7 +85,7 @@ pub unsafe fn patch_main_module_advapi32(specs: &[IatHookSpec]) -> usize {
             break;
         }
         let dll_name_ptr = base.add(d.name as usize);
-        if cstr_eq_ascii_ci(dll_name_ptr, b"advapi32.dll") && d.first_thunk != 0 {
+        if cstr_eq_ascii_ci(dll_name_ptr, target_dll_lower) && d.first_thunk != 0 {
             let ilt_rva = if d.original_first_thunk != 0 {
                 d.original_first_thunk
             } else {
@@ -100,7 +108,12 @@ pub unsafe fn patch_main_module_advapi32(specs: &[IatHookSpec]) -> usize {
                             let iat_entry = iat.add(idx);
                             let orig = ptr::read_volatile(iat_entry);
                             if orig != 0 && orig != spec.detour {
-                                spec.orig_slot.store(orig, Ordering::Release);
+                                let _ = spec.orig_slot.compare_exchange(
+                                    0,
+                                    orig,
+                                    Ordering::AcqRel,
+                                    Ordering::Acquire,
+                                );
                                 let mut old_prot: u32 = 0;
                                 if VirtualProtect(
                                     iat_entry as *const c_void,

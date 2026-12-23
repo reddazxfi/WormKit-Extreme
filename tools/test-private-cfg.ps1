@@ -94,6 +94,12 @@ if ($exports['DirectSoundCreate8'] -ne 11) {
     throw "Expected DirectSoundCreate8 at Ordinal 11, got @$($exports['DirectSoundCreate8'])"
 }
 
+# Verify marker string was NOT stripped by MSVC /OPT:REF
+$ascii = [System.Text.Encoding]::ASCII.GetString($bytes)
+if (-not $ascii.Contains("WK_EX_PRIVATE_CFG_DSOUND_PROXY_V1")) {
+    throw "WK_EX_PRIVATE_CFG_DSOUND_PROXY_V1 marker was stripped from dist\wkExPrivateCfg.dll!"
+}
+
 $fixDir = Join-Path $repo "test_fixtures\private_cfg"
 New-Item -ItemType Directory -Force -Path $fixDir | Out-Null
 $srcPath = Join-Path $fixDir "mock_wa.rs"
@@ -123,6 +129,8 @@ const ERROR_NO_MORE_ITEMS: u32 = 259;
 
 #[link(name = "kernel32")]
 extern "system" {
+    fn LoadLibraryA(name: *const u8) -> isize;
+    fn GetProcAddress(hmod: isize, name: *const u8) -> *const c_void;
     fn Sleep(ms: u32);
 }
 
@@ -383,7 +391,14 @@ fn main() {
         assert_eq!(RegCloseKey(h_t17), ERROR_SUCCESS);
         assert_eq!(RegCloseKey(h_soft), ERROR_SUCCESS);
 
-        // 11. Unrelated HKCU key passes straight through to real advapi32.dll
+        // 11. Mock wk*.dll reading Registry INSIDE its own DllMain (like wkSuperFrontend.dll)
+        let h_wk = LoadLibraryA(b"wkDummyFrontend.dll\0".as_ptr());
+        assert!(h_wk != 0, "Failed to load wkDummyFrontend.dll");
+        let get_val: extern "C" fn() -> u32 =
+            std::mem::transmute(GetProcAddress(h_wk, b"get_dllmain_renderer\0".as_ptr()));
+        assert_eq!(get_val(), 99, "wk*.dll DllMain did not read virtualized WA.ini!");
+
+        // 12. Unrelated HKCU key passes straight through to real advapi32.dll
         let mut h_env: HKEY = 0;
         assert_eq!(
             RegOpenKeyExA(HKEY_CURRENT_USER, b"Environment\0".as_ptr(), 0, 0x20019, &mut h_env),
@@ -398,6 +413,51 @@ fn main() {
 
 rustc --target i686-pc-windows-msvc -O $srcPath -o $exePath
 if ($LASTEXITCODE -ne 0) { throw "Failed to compile mock_wa.rs" }
+
+$wkSrc = Join-Path $fixDir "wk_dummy_frontend.rs"
+$wkDll = Join-Path $fixDir "wkDummyFrontend.dll"
+@'
+#![allow(non_snake_case)]
+use std::ffi::c_void;
+use std::ptr;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+type HKEY = isize;
+const HKEY_CURRENT_USER: HKEY = -2147483647isize;
+const KEY_READ: u32 = 0x20019;
+static SEEN: AtomicU32 = AtomicU32::new(0);
+
+#[link(name = "advapi32")]
+extern "system" {
+    fn RegOpenKeyExA(hKey: HKEY, sub: *const u8, opt: u32, sam: u32, out: *mut HKEY) -> u32;
+    fn RegQueryValueExA(hKey: HKEY, name: *const u8, res: *mut u32, ty: *mut u32, data: *mut u8, len: *mut u32) -> u32;
+    fn RegCloseKey(hKey: HKEY) -> u32;
+}
+
+#[no_mangle]
+pub extern "C" fn get_dllmain_renderer() -> u32 {
+    SEEN.load(Ordering::SeqCst)
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn DllMain(_h: isize, reason: u32, _r: *mut c_void) -> i32 {
+    if reason == 1 {
+        let mut hk: HKEY = 0;
+        if RegOpenKeyExA(HKEY_CURRENT_USER, b"Software\\Team17SoftwareLTD\\WormsArmageddon\\Options\0".as_ptr(), 0, KEY_READ, &mut hk) == 0 {
+            let mut ty: u32 = 0;
+            let mut val: u32 = 0;
+            let mut len: u32 = 4;
+            if RegQueryValueExA(hk, b"Renderer\0".as_ptr(), ptr::null_mut(), &mut ty, &mut val as *mut u32 as *mut u8, &mut len) == 0 {
+                SEEN.store(val, Ordering::SeqCst);
+            }
+            RegCloseKey(hk);
+        }
+    }
+    1
+}
+'@ | Set-Content -Encoding UTF8 $wkSrc
+rustc --target i686-pc-windows-msvc --crate-type cdylib -O $wkSrc -o $wkDll
+if ($LASTEXITCODE -ne 0) { throw "Failed to compile wk_dummy_frontend.rs" }
 
 Write-Host "[3/3] Running mock WA.exe with wkExPrivateCfg.dll..." -ForegroundColor Cyan
 @"

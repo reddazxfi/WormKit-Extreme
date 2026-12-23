@@ -30,11 +30,11 @@ use std::sync::Mutex;
 use wk_common::analyzer::{analyze_with_version, append_wormkitds_finding, format_markdown_report, AnalysisResult, ConflictSeverity};
 use wk_common::cache::{clear_cache, compute_fingerprint, load_cached, save_cached};
 use wk_common::conflicts_db::load_rules;
-use wk_common::ini::{ensure_wa_ini_load_wormkit, read_wa_ini_load_wormkit, IniDocument};
+use wk_common::ini::{ensure_wa_ini_load_wormkit, read_wa_ini_load_wormkit, save_wa_ini_to_profile, IniDocument};
 use wk_common::pe_scan::{detect_wa_version, detect_wormkitds, discover_module_configs, inspect_pe_file, PeStaticInfo, WormKitDsStatus};
 use wk_common::profiles::{
-    apply_staging_on_disk, discover_wk_modules, DiscoveredModule, LaunchBackend, ManagerConfig,
-    Profile, UiMode,
+    apply_staging_on_disk, discover_wk_modules, is_builtin_private_cfg, DiscoveredModule,
+    LaunchBackend, ManagerConfig, Profile, UiMode, BUILTIN_PRIVATE_CFG_DLL,
 };
 use wk_common::protocol::ProbeMode;
 use wk_common::schemas::{
@@ -175,7 +175,6 @@ pub const ID_CHK_REPLAY_FF: isize = 511;
 pub const ID_EDIT_EXTRA_ARGS: isize = 508;
 pub const ID_BTN_CLEAR_CACHE: isize = 509;
 pub const ID_BTN_SAVE_OPTS: isize = 510;
-pub const ID_CHK_PRIVATE_CFG: isize = 512;
 pub const ID_BTN_IMPORT_REG: isize = 513;
 
 // Shared result channel for worker thread -> UI thread
@@ -248,7 +247,6 @@ struct UiHandles {
     h_chk_stale_wb: HWND,
     h_chk_watchdog: HWND,
     h_chk_replay_ff: HWND,
-    h_chk_private_cfg: HWND,
     h_btn_import_reg: HWND,
     h_lbl_args: HWND,
     h_edit_args: HWND,
@@ -847,8 +845,9 @@ impl UiHandles {
 
         // Tab 2 — Settings (.ini & RemapKeys)
         MoveWindow(self.h_combo_cfg_mod, ix, iy, s(200), s(200), 0);
-        MoveWindow(self.h_combo_cfg_file, ix + s(208), iy, (iw - s(498)).max(s(120)), s(200), 0);
+        MoveWindow(self.h_combo_cfg_file, ix + s(208), iy, (iw - s(512)).max(s(120)), s(200), 0);
         MoveWindow(self.h_btn_toggle_raw, ix + iw - s(282), iy, s(90), s(24), 0);
+        MoveWindow(self.h_btn_import_reg, ix + iw - s(296), iy, s(104), s(24), 0);
         MoveWindow(self.h_btn_notepad, ix + iw - s(186), iy, s(96), s(24), 0);
         MoveWindow(self.h_btn_save_ini, ix + iw - s(84), iy, s(84), s(24), 0);
 
@@ -883,12 +882,10 @@ impl UiHandles {
         MoveWindow(self.h_chk_stale_wb, ix, iy + s(156), iw, s(22), 0);
         MoveWindow(self.h_chk_watchdog, ix, iy + s(182), iw, s(22), 0);
         MoveWindow(self.h_chk_replay_ff, ix, iy + s(208), iw, s(22), 0);
-        MoveWindow(self.h_chk_private_cfg, ix, iy + s(238), (iw - s(190)).max(s(220)), s(22), 0);
-        MoveWindow(self.h_btn_import_reg, ix + iw - s(180), iy + s(235), s(180), s(26), 0);
-        MoveWindow(self.h_lbl_args, ix, iy + s(272), s(170), s(22), 0);
-        MoveWindow(self.h_edit_args, ix + s(174), iy + s(270), iw - s(174), s(24), 0);
-        MoveWindow(self.h_btn_clear_cache, ix, iy + s(308), s(160), s(28), 0);
-        MoveWindow(self.h_btn_save_opts, ix + s(170), iy + s(308), s(130), s(28), 0);
+        MoveWindow(self.h_lbl_args, ix, iy + s(242), s(170), s(22), 0);
+        MoveWindow(self.h_edit_args, ix + s(174), iy + s(240), iw - s(174), s(24), 0);
+        MoveWindow(self.h_btn_clear_cache, ix, iy + s(278), s(160), s(28), 0);
+        MoveWindow(self.h_btn_save_opts, ix + s(170), iy + s(278), s(130), s(28), 0);
 
         // Status bar
         SendMessageW(self.h_status, WM_SIZE, 0, 0);
@@ -954,10 +951,34 @@ impl AppData {
             })
             .collect();
 
+        // Insert built-in virtual wkExPrivateCfg.dll in alphabetical position
+        let builtin_row = ModuleUiRow {
+            disc: DiscoveredModule {
+                name: BUILTIN_PRIVATE_CFG_DLL.to_string(),
+                path: self.wa_dir.join(BUILTIN_PRIVATE_CFG_DLL),
+                in_disabled_folder: false,
+                file_size: 0,
+            },
+            pe: PeStaticInfo::default(),
+            configs: vec![self.wa_dir.join("WA.ini")],
+        };
+        let insert_pos = self
+            .modules
+            .iter()
+            .position(|m| {
+                m.disc
+                    .name
+                    .to_ascii_lowercase()
+                    .cmp(&BUILTIN_PRIVATE_CFG_DLL.to_ascii_lowercase())
+                    == std::cmp::Ordering::Greater
+            })
+            .unwrap_or(self.modules.len());
+        self.modules.insert(insert_pos, builtin_row);
+
         let enabled_pairs: Vec<(String, PathBuf)> = self
             .modules
             .iter()
-            .filter(|m| self.cfg.is_module_enabled(&m.disc.name))
+            .filter(|m| !is_builtin_private_cfg(&m.disc.name) && self.cfg.is_module_enabled(&m.disc.name))
             .map(|m| (m.disc.name.clone(), m.disc.path.clone()))
             .collect();
         let enabled_names: Vec<String> = enabled_pairs.iter().map(|(n, _)| n.clone()).collect();
@@ -1029,7 +1050,33 @@ impl AppData {
         SUPPRESS_LV_NOTIFY.store(true, Ordering::SeqCst);
         SendMessageW(ui.h_lv_mods, LVM_DELETEALLITEMS, 0, 0);
 
+        let mut real_order = 0usize;
         for (i, row) in self.modules.iter().enumerate() {
+            if is_builtin_private_cfg(&row.disc.name) {
+                let enabled = self.cfg.private_cfg_enabled;
+                let status_str = if enabled { "Enabled (Built-in)" } else { "Disabled" };
+                let cfg_str = if self.wa_dir.join("WA.ini").is_file() {
+                    "WA.ini"
+                } else {
+                    "(new WA.ini)"
+                };
+                lv_add_row(
+                    ui.h_lv_mods,
+                    i as i32,
+                    &[
+                        &row.disc.name,
+                        "-",
+                        status_str,
+                        "-",
+                        cfg_str,
+                        "Built-in",
+                        "Per-profile WA.ini <-> Registry swapper (replaces wkPrivateCfg.dll; zero DLL injection)",
+                    ],
+                    Some(enabled),
+                );
+                continue;
+            }
+            real_order += 1;
             let enabled = self.cfg.is_module_enabled(&row.disc.name);
             let status_str = if !row.pe.is_valid_pe || !row.pe.is_x86_32 {
                 "INVALID (not 32-bit DLL)"
@@ -1107,7 +1154,7 @@ impl AppData {
                     }
                 });
 
-            let order_str = format!("{}", i + 1);
+            let order_str = format!("{}", real_order);
             lv_add_row(
                 ui.h_lv_mods,
                 i as i32,
@@ -1130,13 +1177,28 @@ impl AppData {
 
     unsafe fn update_order_buttons(&self, ui: &UiHandles) {
         let sel = lv_selected_row(ui.h_lv_mods);
+        let sel_real_pos = sel.and_then(|idx| {
+            let row = self.modules.get(idx)?;
+            if is_builtin_private_cfg(&row.disc.name) {
+                return None;
+            }
+            self.modules
+                .iter()
+                .filter(|m| !is_builtin_private_cfg(&m.disc.name))
+                .position(|m| m.disc.name.eq_ignore_ascii_case(&row.disc.name))
+        });
+        let real_count = self
+            .modules
+            .iter()
+            .filter(|m| !is_builtin_private_cfg(&m.disc.name))
+            .count();
         EnableWindow(
             ui.h_btn_move_up,
-            sel.map(|i| i > 0).unwrap_or(false) as i32,
+            sel_real_pos.map(|i| i > 0).unwrap_or(false) as i32,
         );
         EnableWindow(
             ui.h_btn_move_down,
-            sel.map(|i| i + 1 < self.modules.len()).unwrap_or(false) as i32,
+            sel_real_pos.map(|i| i + 1 < real_count).unwrap_or(false) as i32,
         );
         EnableWindow(
             ui.h_btn_reset_order,
@@ -1148,26 +1210,45 @@ impl AppData {
         let Some(idx) = lv_selected_row(ui.h_lv_mods) else {
             return;
         };
-        let names: Vec<String> = self.modules.iter().map(|m| m.disc.name.clone()).collect();
-        let Some(name) = names.get(idx).cloned() else {
+        let Some(name) = self.modules.get(idx).map(|m| m.disc.name.clone()) else {
             return;
         };
-        if self.cfg.move_module_in_order(&names, &name, delta) {
+        if is_builtin_private_cfg(&name) {
+            return;
+        }
+        let real_names: Vec<String> = self
+            .modules
+            .iter()
+            .filter(|m| !is_builtin_private_cfg(&m.disc.name))
+            .map(|m| m.disc.name.clone())
+            .collect();
+        if self.cfg.move_module_in_order(&real_names, &name, delta) {
             let _ = self.cfg.save(&self.wa_dir);
-            let new_idx = (idx as isize + delta) as i32;
             self.rescan_modules_and_cache(ui);
-            SUPPRESS_LV_NOTIFY.store(true, Ordering::SeqCst);
-            lv_select_row(ui.h_lv_mods, new_idx);
-            SUPPRESS_LV_NOTIFY.store(false, Ordering::SeqCst);
-            self.update_order_buttons(ui);
-            set_status(
-                ui,
-                &format!(
-                    "Moved {} to load order #{} - Play WA & Analyze will use this order (no files renamed).",
-                    name,
-                    new_idx + 1
-                ),
-            );
+            if let Some(new_idx) = self
+                .modules
+                .iter()
+                .position(|m| m.disc.name.eq_ignore_ascii_case(&name))
+            {
+                SUPPRESS_LV_NOTIFY.store(true, Ordering::SeqCst);
+                lv_select_row(ui.h_lv_mods, new_idx as i32);
+                SUPPRESS_LV_NOTIFY.store(false, Ordering::SeqCst);
+                self.update_order_buttons(ui);
+                let real_pos = self
+                    .modules
+                    .iter()
+                    .filter(|m| !is_builtin_private_cfg(&m.disc.name))
+                    .position(|m| m.disc.name.eq_ignore_ascii_case(&name))
+                    .unwrap_or(0);
+                set_status(
+                    ui,
+                    &format!(
+                        "Moved {} to load order #{} - Play WA & Analyze will use this order (no files renamed).",
+                        name,
+                        real_pos + 1
+                    ),
+                );
+            }
         }
     }
 
@@ -1494,16 +1575,23 @@ impl AppData {
             ShowWindow(h, if vis { SW_SHOW } else { SW_HIDE });
         };
 
+        let is_private_cfg = self
+            .cfg_selected_mod
+            .as_deref()
+            .map(is_builtin_private_cfg)
+            .unwrap_or(false);
+
         for h in [
             ui.h_combo_cfg_mod,
             ui.h_combo_cfg_file,
             ui.h_btn_notepad,
             ui.h_btn_save_ini,
-            ui.h_btn_toggle_raw,
             ui.h_lbl_hint,
         ] {
             sw(h, on_tab2);
         }
+        sw(ui.h_btn_toggle_raw, on_tab2 && !is_private_cfg);
+        sw(ui.h_btn_import_reg, on_tab2 && is_private_cfg);
 
         if let Some(m) = &self.cfg_selected_mod {
             let hint = find_schema(m)
@@ -1576,7 +1664,6 @@ impl AppData {
 
     unsafe fn sync_options_tab(&self, ui: &UiHandles) {
         SendMessageW(ui.h_chk_wormkit, BM_SETCHECK, self.cfg.wormkit_enabled as WPARAM, 0);
-        SendMessageW(ui.h_chk_private_cfg, BM_SETCHECK, self.cfg.private_cfg_enabled as WPARAM, 0);
         let is_staging = self.cfg.launch_backend == LaunchBackend::StandardStaging;
         SendMessageW(ui.h_radio_staging, BM_SETCHECK, is_staging as WPARAM, 0);
         SendMessageW(ui.h_radio_filter, BM_SETCHECK, (!is_staging) as WPARAM, 0);
@@ -1651,8 +1738,6 @@ impl AppData {
             ui.h_chk_stale_wb,
             ui.h_chk_watchdog,
             ui.h_chk_replay_ff,
-            ui.h_chk_private_cfg,
-            ui.h_btn_import_reg,
             ui.h_lbl_args,
             ui.h_edit_args,
             ui.h_btn_clear_cache,
@@ -1963,7 +2048,7 @@ impl AppData {
         let enabled_names: Vec<String> = self
             .modules
             .iter()
-            .filter(|m| self.cfg.is_module_enabled(&m.disc.name))
+            .filter(|m| !is_builtin_private_cfg(&m.disc.name) && self.cfg.is_module_enabled(&m.disc.name))
             .map(|m| m.disc.name.clone())
             .collect();
         let has_custom_order = self.cfg.is_custom_load_order(&enabled_names);
@@ -2176,7 +2261,15 @@ unsafe fn run_deferred_modal(ui: &UiHandles, modal: DeferredModal) {
                     let msg = import_registry_to_wa_ini(&st.wa_dir, &prof, was_on)?;
                     st.cfg.private_cfg_enabled = true;
                     let _ = st.cfg.save(&st.wa_dir);
-                    SendMessageW(ui.h_chk_private_cfg, BM_SETCHECK, 1, 0);
+                    st.refresh_modules_listview(ui);
+                    if st
+                        .cfg_selected_mod
+                        .as_deref()
+                        .map(is_builtin_private_cfg)
+                        .unwrap_or(false)
+                    {
+                        st.load_config_for_module(ui, BUILTIN_PRIVATE_CFG_DLL);
+                    }
                     st.refresh_wk_status_label(ui);
                     set_status(ui, &msg);
                     Ok(msg)
@@ -2932,28 +3025,15 @@ unsafe extern "system" fn main_wndproc(
                 ID_CHK_REPLAY_FF,
                 font,
             );
-            let h_chk_private_cfg = create_ctrl(
-                "BUTTON",
-                "wkExPrivateCfg (Per-profile WA.ini <-> Registry swapper)",
-                WS_CHILD | WS_TABSTOP | BS_AUTOCHECKBOX,
-                0,
-                0,
-                0,
-                400,
-                22,
-                hwnd,
-                ID_CHK_PRIVATE_CFG,
-                font,
-            );
             let h_btn_import_reg = create_ctrl(
                 "BUTTON",
-                "Import from Registry...",
+                "Import Reg...",
                 WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON,
                 0,
                 0,
                 0,
-                180,
-                26,
+                104,
+                24,
                 hwnd,
                 ID_BTN_IMPORT_REG,
                 font,
@@ -3068,7 +3148,6 @@ unsafe extern "system" fn main_wndproc(
                 h_chk_stale_wb,
                 h_chk_watchdog,
                 h_chk_replay_ff,
-                h_chk_private_cfg,
                 h_btn_import_reg,
                 h_lbl_args,
                 h_edit_args,
@@ -3300,23 +3379,53 @@ unsafe extern "system" fn main_wndproc(
                     && ((nmlv.uNewState ^ nmlv.uOldState) & 0xF000) != 0
                     && nmlv.iItem >= 0
                 {
-                    APP.with(|cell| {
+                    let modal = APP.with(|cell| {
                         let Ok(mut b) = cell.try_borrow_mut() else {
-                            return;
+                            return DeferredModal::None;
                         };
                         let Some(st) = b.as_mut() else {
-                            return;
+                            return DeferredModal::None;
                         };
                         let idx = nmlv.iItem as usize;
                         if let Some(row) = st.modules.get(idx) {
                             let checked = lv_is_checked(ui.h_lv_mods, nmlv.iItem);
                             let name = row.disc.name.clone();
+                            if is_builtin_private_cfg(&name) {
+                                let prof = st.cfg.active_profile.clone();
+                                let wk = st.cfg.wormkit_enabled;
+                                let res = if checked {
+                                    enable_private_cfg(&st.wa_dir, &prof, wk)
+                                } else {
+                                    disable_private_cfg(&st.wa_dir, &prof)
+                                };
+                                match res {
+                                    Ok(msg) => {
+                                        st.cfg.private_cfg_enabled = checked;
+                                        let _ = st.cfg.save(&st.wa_dir);
+                                        st.refresh_modules_listview(&ui);
+                                        st.refresh_wk_status_label(&ui);
+                                        set_status(&ui, &msg);
+                                        return DeferredModal::None;
+                                    }
+                                    Err(e) => {
+                                        st.refresh_modules_listview(&ui);
+                                        return DeferredModal::Message {
+                                            title: "wkExPrivateCfg Error".into(),
+                                            body: e,
+                                            flags: MB_OK | MB_ICONERROR,
+                                        };
+                                    }
+                                }
+                            }
                             st.cfg.set_module_enabled(&name, checked);
                             let _ = st.cfg.save(&st.wa_dir);
                             let enabled: Vec<String> = st
                                 .modules
                                 .iter()
-                                .filter(|m| st.cfg.is_module_enabled(&m.disc.name))
+                                .filter(|m| {
+                                    !is_builtin_private_cfg(&m.disc.name)
+                                        && st.cfg.is_module_enabled(&m.disc.name)
+                                })
                                 .map(|m| m.disc.name.clone())
                                 .collect();
                             let rules = load_rules(&st.wa_dir);
@@ -3333,7 +3442,9 @@ unsafe extern "system" fn main_wndproc(
                                 ),
                             );
                         }
+                        DeferredModal::None
                     });
+                    run_deferred_modal(&ui, modal);
                 } else if (nmlv.uChanged & LVIF_STATE) != 0
                     && ((nmlv.uNewState ^ nmlv.uOldState) & LVIS_SELECTED) != 0
                 {
@@ -3432,38 +3543,6 @@ unsafe extern "system" fn main_wndproc(
                             set_status(&ui, "WormKit DISABLED (LoadWormKitModules=0; WA will launch with /nowk)");
                         }
                         DeferredModal::None
-                    }
-                    ID_CHK_PRIVATE_CFG => {
-                        let enabled = SendMessageW(ui.h_chk_private_cfg, BM_GETCHECK, 0, 0) != 0;
-                        let prof = st.cfg.active_profile.clone();
-                        let wk = st.cfg.wormkit_enabled;
-                        let res = if enabled {
-                            enable_private_cfg(&st.wa_dir, &prof, wk)
-                        } else {
-                            disable_private_cfg(&st.wa_dir, &prof)
-                        };
-                        match res {
-                            Ok(msg) => {
-                                st.cfg.private_cfg_enabled = enabled;
-                                let _ = st.cfg.save(&st.wa_dir);
-                                st.refresh_wk_status_label(&ui);
-                                set_status(&ui, &msg);
-                                DeferredModal::None
-                            }
-                            Err(e) => {
-                                SendMessageW(
-                                    ui.h_chk_private_cfg,
-                                    BM_SETCHECK,
-                                    st.cfg.private_cfg_enabled as WPARAM,
-                                    0,
-                                );
-                                DeferredModal::Message {
-                                    title: "wkExPrivateCfg Error".into(),
-                                    body: e,
-                                    flags: MB_OK | MB_ICONERROR,
-                                }
-                            }
-                        }
                     }
                     ID_BTN_IMPORT_REG => DeferredModal::ConfirmImportRegistry,
                     ID_COMBO_PROFILE if code == CBN_SELCHANGE => {
@@ -3632,6 +3711,30 @@ unsafe extern "system" fn main_wndproc(
                         if let Some(path) = &st.cfg_active_file {
                             match st.cfg_doc.save(path) {
                                 Ok(()) => {
+                                    if st
+                                        .cfg_selected_mod
+                                        .as_deref()
+                                        .map(is_builtin_private_cfg)
+                                        .unwrap_or(false)
+                                    {
+                                        let _ = save_wa_ini_to_profile(
+                                            &st.wa_dir,
+                                            &st.cfg.active_profile,
+                                        );
+                                        if st.cfg.private_cfg_enabled {
+                                            if let Err(e) = apply_wa_ini_to_registry(&st.wa_dir) {
+                                                return DeferredModal::Message {
+                                                    title: "wkExPrivateCfg Error".into(),
+                                                    body: format!(
+                                                        "Saved WA.ini, but failed to apply to Registry:\n{}",
+                                                        e
+                                                    ),
+                                                    flags: MB_OK | MB_ICONERROR,
+                                                };
+                                            }
+                                        }
+                                        st.refresh_wk_status_label(&ui);
+                                    }
                                     set_status(&ui, &format!("Saved {}", path.display()));
                                     DeferredModal::None
                                 }

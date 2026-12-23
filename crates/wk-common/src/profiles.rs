@@ -9,6 +9,13 @@ use std::path::{Path, PathBuf};
 pub const DISABLED_DIR_NAME: &str = "WormKit_Disabled";
 pub const META_DIR_NAME: &str = ".wkmanager";
 pub const WA_INI_PROFILES_DIR: &str = "wa_ini_profiles";
+/// Virtual built-in module name for WormKit Extreme's lossless HKCU <-> `WA.ini` swapper.
+pub const BUILTIN_PRIVATE_CFG_DLL: &str = "wkExPrivateCfg.dll";
+
+/// Returns true if `name` refers to the virtual built-in `wkExPrivateCfg.dll` module.
+pub fn is_builtin_private_cfg(name: &str) -> bool {
+    name.eq_ignore_ascii_case(BUILTIN_PRIVATE_CFG_DLL)
+}
 
 /// Converts a profile name into a safe, collision-free lowercase filename slug.
 pub fn profile_ini_slug(name: &str) -> String {
